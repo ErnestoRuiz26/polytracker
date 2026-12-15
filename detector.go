@@ -37,6 +37,35 @@ type Detector struct {
 	// same whale don't re-paginate its entire position book every time.
 	statsMu    sync.Mutex
 	statsCache map[string]walletStatsEntry
+
+	// sharpLookup returns the saved sharp record for a wallet (nil = no
+	// watchlist). Used by the section D copy rules.
+	sharpLookup func(wallet string) (SharpEntry, bool)
+}
+
+// SetSharpLookup wires the sharps section of the watchlist into the detector
+// so alerts can be assessed against the copy rules.
+func (d *Detector) SetSharpLookup(f func(wallet string) (SharpEntry, bool)) {
+	d.sharpLookup = f
+}
+
+// applyCopyRules annotates the alert with its section D assessment and reports
+// whether it should still be emitted: false only when copy.gate is on and the
+// verdict is not COPY. With the gate off (the default) alerts are never dropped.
+func (d *Detector) applyCopyRules(alert *WhaleTrade) bool {
+	var entry *SharpEntry
+	if d.sharpLookup != nil {
+		if e, ok := d.sharpLookup(alert.Trade.Wallet); ok {
+			entry = &e
+		}
+	}
+	a := assessCopy(d.config.Copy, entry, *alert, time.Now())
+	alert.Context.Copy = &a
+	if d.config.Copy.Gate && a.Verdict != copyVerdictCopy {
+		slog.Debug("dropping alert: copy gate", "verdict", a.Verdict, "wallet", shortID(alert.Trade.Wallet))
+		return false
+	}
+	return true
 }
 
 // walletStatsEntry is a cached track-record lookup. stats is nil for a failed
@@ -332,6 +361,9 @@ func (d *Detector) CheckMarket(ctx context.Context, tm TrackedMarket) ([]WhaleTr
 			)
 			continue
 		}
+		if !d.applyCopyRules(&alert) {
+			continue
+		}
 		alerts = append(alerts, alert)
 	}
 
@@ -343,8 +375,8 @@ func (d *Detector) enrichTrade(ctx context.Context, market Market, trade Trade, 
 	alert := d.buildBaseAlert(market, trade, oi, endDate)
 
 	// Determine which token ID to use for CLOB calls.
-	// The trade's Asset field is the token ID.
-	tokenID := trade.Asset
+	// The trade's TokenID field is the outcome token ID.
+	tokenID := trade.TokenID
 	if tokenID == "" && len(market.TokenIDs) > 0 {
 		// Fallback: use the first token ID from the market.
 		tokenID = market.TokenIDs[0]
@@ -390,17 +422,24 @@ func (d *Detector) enrichTrade(ctx context.Context, market Market, trade Trade, 
 		var sizeNow float64
 		var matched *Position
 		for i := range positions {
-			if positions[i].Asset == trade.Asset {
+			if positions[i].TokenID == trade.TokenID {
 				matched = &positions[i]
-				sizeNow = positions[i].Size
+				sizeNow = positions[i].CurrentSize
 				break
 			}
 		}
+		holdsOpposite := false
+		for i := range positions {
+			if positions[i].ConditionID == market.ConditionID && positions[i].TokenID != trade.TokenID && positions[i].CurrentSize > 0 {
+				holdsOpposite = true
+			}
+		}
+		alert.Context.WalletHoldsOpposite = &holdsOpposite
 		alert.Context.PositionAction = classifyPosition(trade.Side, trade.Size, sizeNow)
 		if matched != nil {
 			alert.Context.WalletAvgPrice = matched.AvgPrice
 			alert.Context.WalletRealizedPnl = matched.RealizedPnl
-			alert.Context.WalletPositionSize = matched.Size
+			alert.Context.WalletPositionSize = matched.CurrentSize
 		}
 	} else {
 		slog.Debug("positions fetch failed", "error", err)
@@ -424,7 +463,7 @@ func computeWalletStats(positions []Position) *WalletStatsInfo {
 	s := &WalletStatsInfo{Positions: len(positions)}
 	wins := 0
 	for i := range positions {
-		pnl := positions[i].TotalPnl()
+		pnl := positions[i].TotalPnL
 		s.TotalPnl += pnl
 		if pnl > minDecidedPnl {
 			wins++
@@ -490,6 +529,7 @@ func (d *Detector) buildBaseAlert(market Market, trade Trade, oi float64, endDat
 			ConditionID: market.ConditionID,
 			Slug:        market.Slug,
 			MarketURL:   "https://polymarket.com/market/" + market.Slug,
+			Liquidity:   market.LiquidityNum,
 		},
 		Trade: WhaleTradeLeg{
 			Size:      trade.Size,
@@ -611,6 +651,9 @@ func (d *Detector) EnrichTradesDirect(ctx context.Context, trades []Trade) ([]Wh
 			)
 			continue
 		}
+		if !d.applyCopyRules(&alert) {
+			continue
+		}
 		alerts = append(alerts, alert)
 	}
 	return alerts, nil
@@ -630,7 +673,7 @@ func (d *Detector) SetWalletCheckpoint(walletAddress string, ts int64) {
 // CheckWallet inspects recent trades for a user wallet and returns
 // new trades since the last check, enriched with context.
 func (d *Detector) CheckWallet(ctx context.Context, walletAddress string) ([]WhaleTrade, error) {
-	trades, err := d.client.FetchUserTrades(ctx, walletAddress, recentTradesLimit, 0)
+	trades, _, err := d.client.FetchUserTrades(ctx, walletAddress, recentTradesLimit, "", false)
 	if err != nil {
 		return nil, fmt.Errorf("user trades: %w", err)
 	}

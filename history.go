@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
-	"sync"
 )
 
 // bucketCount is the number of entry-price buckets (deciles: 0.0-0.1 … 0.9-1.0).
@@ -56,7 +55,7 @@ func aggregateHistory(wallet string, resolved []Position) WalletHistory {
 
 	for i := range resolved {
 		p := resolved[i]
-		pnl := p.TotalPnl()
+		pnl := p.TotalPnL
 		win := pnl > 0
 
 		h.TotalRealizedPnl += pnl
@@ -88,40 +87,21 @@ func aggregateHistory(wallet string, resolved []Position) WalletHistory {
 	return h
 }
 
-// resolveClosedMarkets looks up each unique condition ID concurrently and
-// returns the set that report closed=true. Lookup failures are logged and
-// treated as not-resolved (the position is excluded) rather than aborting.
-func resolveClosedMarkets(ctx context.Context, client *Client, conditionIDs []string, maxConcurrency int) map[string]bool {
+// resolveClosedMarkets looks up the unique condition IDs through batched Gamma
+// requests (100 per call) and returns the set that have closed and settled.
+// A failed lookup is logged and the affected markets are treated as unresolved
+// (excluded) rather than aborting the command.
+func resolveClosedMarkets(ctx context.Context, client *Client, conditionIDs []string) map[string]bool {
 	closed := make(map[string]bool, len(conditionIDs))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxConcurrency)
-
-	for _, cid := range conditionIDs {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(conditionID string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			m, err := client.FetchMarketByConditionID(ctx, conditionID)
-			if err != nil {
-				slog.Debug("resolution lookup failed, treating as unresolved",
-					"conditionId", shortID(conditionID), "error", err)
-				return
-			}
-			if m.Closed {
-				mu.Lock()
-				closed[conditionID] = true
-				mu.Unlock()
-			}
-		}(cid)
+	markets, err := client.FetchGammaMarkets(ctx, conditionIDs)
+	if err != nil {
+		slog.Debug("resolution lookup incomplete, unresolved markets excluded", "error", err)
 	}
-
-	wg.Wait()
+	for id, m := range markets {
+		if m.Resolved() {
+			closed[id] = true
+		}
+	}
 	return closed
 }
 
@@ -155,7 +135,7 @@ func buildWalletHistory(ctx context.Context, client *Client, cfg *Config, wallet
 	}
 
 	conditionIDs := uniqueConditionIDs(positions)
-	closed := resolveClosedMarkets(ctx, client, conditionIDs, cfg.MaxConcurrency)
+	closed := resolveClosedMarkets(ctx, client, conditionIDs)
 
 	var resolved []Position
 	for _, p := range positions {

@@ -30,6 +30,9 @@ type Market struct {
 	// Parsed on demand via EndTime(); may be empty if the API omits it.
 	EndDateRaw string `json:"endDate"`
 
+	// LiquidityNum is the market's order-book liquidity in USD (Gamma).
+	LiquidityNum float64 `json:"liquidityNum"`
+
 	// Parsed token IDs for the YES/NO outcome tokens.
 	// Populated by ParseTokenIDs() after unmarshaling.
 	TokenIDs []string `json:"-"`
@@ -112,18 +115,18 @@ func (cm *ClobMarket) ToMarket() *Market {
 // Size is the number of shares; Price is 0-1 representing probability.
 // USD value = Size * Price (since shares are denominated in USDC).
 type Trade struct {
-	ProxyWallet     string  `json:"proxyWallet"`
-	Asset           string  `json:"asset"`
-	ConditionID     string  `json:"conditionId"`
+	ProxyWallet     string  `json:"proxy_wallet"`
+	TokenID         string  `json:"token_id"`
+	ConditionID     string  `json:"condition_id"`
 	Size            float64 `json:"size"`
 	Price           float64 `json:"price"`
-	Timestamp       int64   `json:"timestamp"`
+	Timestamp       int64   `json:"timestamp"` // epoch seconds
 	Title           string  `json:"title"`
 	Slug            string  `json:"slug"`
 	Outcome         string  `json:"outcome"`
-	OutcomeIndex    int     `json:"outcomeIndex"`
+	OutcomeIndex    int     `json:"outcome_index"`
 	Side            string  `json:"side"`
-	TransactionHash string  `json:"transactionHash"`
+	TransactionHash string  `json:"transaction_hash"`
 }
 
 // USDValue returns the dollar value of this trade.
@@ -139,46 +142,46 @@ func (t *Trade) USDValue() float64 {
 
 // OpenInterest represents OI for a single market condition.
 type OpenInterest struct {
-	Market string  `json:"market"`
-	Value  float64 `json:"value"`
+	ConditionID string  `json:"condition_id"`
+	Value       float64 `json:"value"`
 }
 
 // ---------------------------------------------------------------------------
 // Data API: Positions
 // ---------------------------------------------------------------------------
 
-// Position is a wallet's current holding of a single outcome token, from the
-// Data API /positions endpoint. Used to classify whether a trade opened or
-// closed a position (see classifyPosition).
+// Position is a wallet's holding of a single outcome token, from the Data API
+// v2 /v2/positions endpoint. Used to classify whether a trade opened or closed
+// a position (see classifyPosition) and to build wallet track records.
+// Rows with Status CLOSED have CurrentSize 0 but keep their lifetime TotalSize.
 type Position struct {
-	ProxyWallet string  `json:"proxyWallet"`
-	Asset       string  `json:"asset"`
-	ConditionID string  `json:"conditionId"`
-	Size        float64 `json:"size"`
-	AvgPrice    float64 `json:"avgPrice"`
-	RealizedPnl float64 `json:"realizedPnl"`
-	CashPnl     float64 `json:"cashPnl"`
-	CurPrice    float64 `json:"curPrice"`
-	Title       string  `json:"title"`
-
-	// InitialValue is the USD cost basis of the shares still held; TotalBought
-	// is the cumulative number of shares ever bought (including ones since sold).
-	// avgPrice × totalBought approximates the total USD ever put into the
-	// position, which is the denominator for ROI.
-	InitialValue float64 `json:"initialValue"`
-	TotalBought  float64 `json:"totalBought"`
+	ProxyWallet     string  `json:"proxy_wallet"`
+	TokenID         string  `json:"token_id"`
+	ConditionID     string  `json:"condition_id"`
+	CurrentSize     float64 `json:"current_size"`
+	AvgPrice        float64 `json:"avg_price"`
+	TotalSize       float64 `json:"total_size"` // cumulative shares ever bought
+	CurrentPrice    float64 `json:"current_price"`
+	RealizedPnl     float64 `json:"realized_pnl"`
+	UnrealizedPnl   float64 `json:"unrealized_pnl"`
+	TotalPnL        float64 `json:"total_pnl"` // realized + unrealized
+	Status          string  `json:"status"`
+	Title           string  `json:"title"`
+	Slug            string  `json:"slug"`
+	EventID         string  `json:"event_id"`
+	EventSlug       string  `json:"event_slug"`
+	Outcome         string  `json:"outcome"`
+	OutcomeIndex    int     `json:"outcome_index"`
+	OppositeTokenID string  `json:"opposite_token_id"`
+	EndDate         string  `json:"end_date"`
+	FirstEntryAt    int64   `json:"first_entry_at"` // epoch seconds
+	LastEventAt     int64   `json:"last_event_at"`  // epoch seconds
 }
 
-// InvestedUSD estimates the total dollars ever committed to this position.
+// InvestedUSD estimates the total dollars ever committed to this position:
+// avg_price x total_size. (total_cost_usdc is 0 on CLOSED rows, so unusable.)
 func (p *Position) InvestedUSD() float64 {
-	return p.AvgPrice * p.TotalBought
-}
-
-// TotalPnl is the position's full P&L: profit locked in from earlier sells
-// (RealizedPnl) plus the gain/loss on shares still held (CashPnl). For a market
-// that has resolved, the held portion is settled, so this is fully realized.
-func (p *Position) TotalPnl() float64 {
-	return p.RealizedPnl + p.CashPnl
+	return p.AvgPrice * p.TotalSize
 }
 
 // ---------------------------------------------------------------------------
@@ -187,16 +190,16 @@ func (p *Position) TotalPnl() float64 {
 
 // Holder represents a single token holder.
 type Holder struct {
-	ProxyWallet  string  `json:"proxyWallet"`
+	ProxyWallet  string  `json:"proxy_wallet"`
 	Amount       float64 `json:"amount"`
 	Name         string  `json:"name"`
 	Pseudonym    string  `json:"pseudonym"`
-	OutcomeIndex int     `json:"outcomeIndex"`
+	OutcomeIndex int     `json:"outcome_index"`
 }
 
 // HolderGroup groups holders by their token (outcome token ID).
 type HolderGroup struct {
-	Token   string   `json:"token"`
+	Token   string   `json:"token_id"`
 	Holders []Holder `json:"holders"`
 }
 
@@ -247,6 +250,8 @@ type WhaleMarket struct {
 	ConditionID string `json:"conditionId"`
 	Slug        string `json:"slug"`
 	MarketURL   string `json:"marketUrl"`
+	// Liquidity is the market's liquidity in USD (Gamma); 0 when unknown.
+	Liquidity float64 `json:"liquidity,omitempty"`
 }
 
 type WhaleTradeLeg struct {
@@ -284,6 +289,13 @@ type WhaleContext struct {
 	// realized + unrealized), fetched best-effort and cached. Nil when the
 	// lookup failed — the alert still fires without it.
 	WalletStats *WalletStatsInfo `json:"walletStats,omitempty"`
+
+	// WalletHoldsOpposite is whether the wallet currently holds the other
+	// outcome of this market (arb/hedge). Nil when the positions lookup failed.
+	WalletHoldsOpposite *bool `json:"walletHoldsOpposite,omitempty"`
+
+	// Copy is the section D copy-rule assessment (see assessCopy).
+	Copy *CopyAssessment `json:"copy,omitempty"`
 
 	// SignalScore is the composite 0-100 signal strength (see computeScore).
 	// ScoreBreakdown holds the individual [0,1] sub-scores for tuning/debug.

@@ -36,11 +36,13 @@ const (
 
 	// Discord embed colors: green for buys, red for sells, blue/grey for
 	// lifecycle (start/stop) events.
-	colorBuy   = 0x2ECC71
-	colorSell  = 0xE74C3C
-	colorStart = 0x3498DB
-	colorStop  = 0x95A5A6
-	colorScout = 0xF1C40F // gold — new WATCH wallet found
+	colorBuy       = 0x2ECC71
+	colorSell      = 0xE74C3C
+	colorStart     = 0x3498DB
+	colorStop      = 0x95A5A6
+	colorScout     = 0xF1C40F // gold — new WATCH wallet found
+	colorSharp     = 0x9B59B6 // purple — new sharp wallet
+	colorSharpFail = 0xE67E22 // orange — saved sharp failed its re-check
 )
 
 // discordPayload is the webhook request body.
@@ -225,6 +227,18 @@ func buildDiscordPayload(alert WhaleTrade) discordPayload {
 			Value:  fmt.Sprintf("$%+.2f P&L, %.0f%% win rate (%d/%d positions)", ws.TotalPnl, ws.WinRate*100, ws.Decided, ws.Positions),
 			Inline: false,
 		})
+	}
+	if c := alert.Context.Copy; c != nil {
+		var lines []string
+		for _, ch := range c.Checks {
+			lines = append(lines, fmt.Sprintf("%s %s", map[string]string{checkPass: "✅", checkFail: "❌", checkUnknown: "❔"}[ch.Status], ch.Rule))
+		}
+		val := strings.Join(lines, "\n")
+		if c.SuggestedSizeUSD > 0 {
+			val += fmt.Sprintf("\nSize: $%.2f of your bankroll", c.SuggestedSizeUSD)
+		}
+		val += "\n" + strings.Join(c.Guidance, "\n")
+		fields = append(fields, discordField{Name: "Copy: " + c.Verdict, Value: truncate(val, 1000), Inline: false})
 	}
 	fields = append(fields, discordField{Name: "Wallet", Value: alert.Trade.Wallet, Inline: false})
 

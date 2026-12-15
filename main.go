@@ -118,6 +118,19 @@ func main() {
 	client := NewClient(cfg)
 	defer client.Close()
 	detector := NewDetector(client, cfg)
+
+	// One shared watchlist instance: the scout writes it and the detector reads
+	// the sharps section for the copy rules. A load failure disables both.
+	var wl *Watchlist
+	if cfg.AutoScout {
+		var err error
+		if wl, err = LoadWatchlist(cfg.WatchlistFile); err != nil {
+			slog.Warn("auto-scout disabled: watchlist unavailable", "error", err)
+			wl = nil
+		} else {
+			detector.SetSharpLookup(wl.GetSharp)
+		}
+	}
 	notifier := NewDiscordNotifier(cfg.DiscordWebhookURL) // nil when unconfigured
 	alerter := NewAlerter(logFile, notifier)
 
@@ -174,7 +187,7 @@ func main() {
 	case "track":
 		if walletID != "" {
 			runWalletMode(ctx, client, detector, alerter, cfg, walletID)
-		} else if err := runMarketMode(ctx, client, detector, alerter, notifier, cfg); err != nil {
+		} else if err := runMarketMode(ctx, client, detector, alerter, notifier, cfg, wl); err != nil {
 			slog.Error("market tracking failed", "error", err)
 			notifyStop("\nReason: error — see logs")
 			os.Exit(1)
@@ -192,13 +205,13 @@ func runWalletMode(ctx context.Context, client *Client, detector *Detector, aler
 	slog.Info("wallet tracking mode active", "wallet", walletID)
 
 	// 1. Fetch and paginate historical trades on startup.
-	offset := 0
+	cursor := "" // v2 trades page by cursor only; offset is rejected with HTTP 400
 	var maxTS int64
 	scanner := bufio.NewScanner(os.Stdin)
 
 	for {
-		fmt.Printf("\nFetching historical trades for wallet %s (offset: %d, limit: %d)...\n", walletID, offset, historicalPageSize)
-		trades, err := client.FetchUserTrades(ctx, walletID, historicalPageSize, offset)
+		fmt.Printf("\nFetching historical trades for wallet %s (limit: %d)...\n", walletID, historicalPageSize)
+		trades, nextCursor, err := client.FetchUserTrades(ctx, walletID, historicalPageSize, cursor, false)
 		if err != nil {
 			slog.Error("failed to fetch user trades", "error", err)
 			break
@@ -229,7 +242,11 @@ func runWalletMode(ctx context.Context, client *Client, detector *Detector, aler
 			break
 		}
 		if strings.ToLower(strings.TrimSpace(scanner.Text())) == "next" {
-			offset += historicalPageSize
+			if nextCursor == "" {
+				fmt.Println("No more historical trades found.")
+				break
+			}
+			cursor = nextCursor
 		} else {
 			break
 		}
@@ -256,19 +273,14 @@ func runWalletMode(ctx context.Context, client *Client, detector *Detector, aler
 
 // runMarketMode monitors all active markets, refreshing the tracked-market list
 // on its own interval and polling each market for whale trades.
-func runMarketMode(ctx context.Context, client *Client, detector *Detector, alerter *Alerter, notifier *DiscordNotifier, cfg *Config) error {
+func runMarketMode(ctx context.Context, client *Client, detector *Detector, alerter *Alerter, notifier *DiscordNotifier, cfg *Config, wl *Watchlist) error {
 	// Auto-scout: background evaluation of whale wallets into the watchlist.
 	// A load failure disables scouting but never blocks tracking.
 	var scout *Scout
-	if cfg.AutoScout {
-		wl, err := LoadWatchlist(cfg.WatchlistFile)
-		if err != nil {
-			slog.Warn("auto-scout disabled: watchlist unavailable", "error", err)
-		} else {
-			scout = NewScout(client, cfg, wl, notifier)
-			go scout.Run(ctx)
-			fmt.Printf("Auto-scout on: %d wallet(s) currently in %s\n", wl.Len(), cfg.WatchlistFile)
-		}
+	if wl != nil {
+		scout = NewScout(client, cfg, wl, notifier)
+		go scout.Run(ctx)
+		fmt.Printf("Auto-scout on: %d whale(s), %d sharp(s) currently in %s\n", wl.Len(), wl.LenSharps(), cfg.WatchlistFile)
 	}
 
 	// Bootstrap: fetch markets before entering the main loop. This issues one

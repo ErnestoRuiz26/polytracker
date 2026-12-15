@@ -89,6 +89,11 @@ type Config struct {
 	// automatically if missing.
 	WatchlistFile string `json:"watchlist_file"`
 
+	// Sharp configures the sharp-wallet filter (sections A-C of the spec);
+	// Copy configures the copy rules annotated on alerts (section D).
+	Sharp SharpConfig `json:"sharp"`
+	Copy  CopyConfig  `json:"copy"`
+
 	// API base URLs — separated so they can be pointed at proxies or mocks.
 	GammaBaseURL string `json:"gamma_base_url"`
 	DataBaseURL  string `json:"data_base_url"`
@@ -215,6 +220,16 @@ func (cfg *Config) PrintSettings() {
 		autoScout = "on → " + cfg.WatchlistFile
 	}
 	fmt.Printf("  auto_scout:               %s\n", autoScout)
+	sharps := "off"
+	if cfg.Sharp.Enabled && cfg.AutoScout {
+		sharps = "on → \"sharps\" section of " + cfg.WatchlistFile
+	}
+	fmt.Printf("  sharp filter:             %s\n", sharps)
+	gate := "annotate only"
+	if cfg.Copy.Gate {
+		gate = "gate (drop non-COPY alerts)"
+	}
+	fmt.Printf("  copy rules:               %s\n", gate)
 	// Never print the webhook URL itself — it is a posting credential.
 	discord := "off"
 	if cfg.DiscordWebhookURL != "" {
@@ -242,6 +257,8 @@ func defaults() *Config {
 		CLOBBaseURL:           "https://clob.polymarket.com",
 		RateLimitRPS:          10,
 		LogLevel:              "warn",
+		Sharp:                 defaultSharpConfig(),
+		Copy:                  defaultCopyConfig(),
 		// Insider-pattern defaults: only flag sizeable bets on unlikely
 		// outcomes. Near-certain entries (price > 0.60) carry no information
 		// worth copying, and sub-$1000 trades aren't conviction.
@@ -287,6 +304,9 @@ func applyEnvOverrides(cfg *Config) {
 	envStrInto("PT_CLOB_URL", &cfg.CLOBBaseURL)
 	envInt("PT_RATE_LIMIT_RPS", &cfg.RateLimitRPS)
 	envStrInto("PT_LOG_LEVEL", &cfg.LogLevel)
+	envBool("PT_SHARP_ENABLED", &cfg.Sharp.Enabled)
+	envFloat("PT_BANKROLL_USD", &cfg.Copy.BankrollUSD)
+	envBool("PT_COPY_GATE", &cfg.Copy.Gate)
 }
 
 // --- env helpers: each assigns to *dst only when the var is set and parses ---

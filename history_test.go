@@ -39,13 +39,13 @@ func TestNewBuckets(t *testing.T) {
 }
 
 func TestAggregateHistory(t *testing.T) {
-	// Mix of wins/losses across buckets. TotalPnl = RealizedPnl + CashPnl.
+	// Mix of wins/losses across buckets. TotalPnL is the v2 total_pnl field.
 	positions := []Position{
-		{AvgPrice: 0.05, RealizedPnl: 10, CashPnl: 0},  // bucket 0, win, +10
-		{AvgPrice: 0.08, RealizedPnl: 0, CashPnl: -4},  // bucket 0, loss, -4
-		{AvgPrice: 0.55, RealizedPnl: 2, CashPnl: 3},   // bucket 5, win, +5
-		{AvgPrice: 0.95, RealizedPnl: -1, CashPnl: -1}, // bucket 9, loss, -2
-		{AvgPrice: 0.95, RealizedPnl: 0, CashPnl: 0},   // bucket 9, zero -> not a win
+		{AvgPrice: 0.05, TotalPnL: 10}, // bucket 0, win, +10
+		{AvgPrice: 0.08, TotalPnL: -4}, // bucket 0, loss, -4
+		{AvgPrice: 0.55, TotalPnL: 5},  // bucket 5, win, +5
+		{AvgPrice: 0.95, TotalPnL: -2}, // bucket 9, loss, -2
+		{AvgPrice: 0.95, TotalPnL: 0},  // bucket 9, zero -> not a win
 	}
 	h := aggregateHistory("0xW", positions)
 
@@ -127,8 +127,8 @@ func TestWalletVerdict(t *testing.T) {
 
 func TestAggregateHistoryROI(t *testing.T) {
 	positions := []Position{
-		{AvgPrice: 0.5, TotalBought: 100, RealizedPnl: 25, CashPnl: 0},  // invested 50, +25
-		{AvgPrice: 0.2, TotalBought: 250, RealizedPnl: 0, CashPnl: -50}, // invested 50, -50
+		{AvgPrice: 0.5, TotalSize: 100, TotalPnL: 25},  // invested 50, +25
+		{AvgPrice: 0.2, TotalSize: 250, TotalPnL: -50}, // invested 50, -50
 	}
 	h := aggregateHistory("0xW", positions)
 	if h.TotalInvested != 100 {
@@ -140,7 +140,7 @@ func TestAggregateHistoryROI(t *testing.T) {
 }
 
 func TestAggregateHistoryROIZeroInvested(t *testing.T) {
-	h := aggregateHistory("0xW", []Position{{RealizedPnl: 10}})
+	h := aggregateHistory("0xW", []Position{{TotalPnL: 10}})
 	if h.ROI != 0 {
 		t.Errorf("ROI = %v, want 0 when invested unknown", h.ROI)
 	}

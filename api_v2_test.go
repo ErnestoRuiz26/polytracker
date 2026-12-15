@@ -1,0 +1,206 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// v2Server serves canned {data, pagination} pages and records every request's
+// query, rejecting the params Data API v2 rejects (offset, market).
+type v2Server struct {
+	t       *testing.T
+	mu      sync.Mutex
+	queries []map[string]string
+	handler func(path string, q map[string]string) (body string, status int)
+	srv     *httptest.Server
+}
+
+func newV2Server(t *testing.T, h func(path string, q map[string]string) (string, int)) *v2Server {
+	s := &v2Server{t: t, handler: h}
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := map[string]string{}
+		for k, v := range r.URL.Query() {
+			q[k] = strings.Join(v, ",")
+		}
+		s.mu.Lock()
+		s.queries = append(s.queries, q)
+		s.mu.Unlock()
+		if _, bad := q["offset"]; bad {
+			http.Error(w, `{"error":"offset not supported"}`, http.StatusBadRequest)
+			return
+		}
+		if _, bad := q["market"]; bad {
+			http.Error(w, `{"error":"market not supported"}`, http.StatusBadRequest)
+			return
+		}
+		body, status := h(r.URL.Path, q)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func page(rows string, next string) string {
+	n := "null"
+	if next != "" {
+		n = fmt.Sprintf("%q", next)
+	}
+	return fmt.Sprintf(`{"data":[%s],"pagination":{"has_more":%v,"next_cursor":%s}}`, rows, next != "", n)
+}
+
+func TestFetchPositionsAllStatusesDedupedAndCursorPaged(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if path != "/v2/positions" {
+			return `{}`, 404
+		}
+		switch q["status"] {
+		case "OPEN":
+			return page(`{"token_id":"A","status":"OPEN"}`, ""), 200
+		case "REDEEMABLE":
+			return page(`{"token_id":"B","status":"REDEEMABLE"}`, ""), 200
+		case "REDEEMABLE_LOST":
+			// API status filters are not strictly exclusive: B repeats here.
+			return page(`{"token_id":"B","status":"REDEEMABLE"},{"token_id":"C","status":"REDEEMABLE_LOST"}`, ""), 200
+		case "CLOSED":
+			if q["cursor"] == "" {
+				return page(`{"token_id":"D","status":"CLOSED"}`, "p2"), 200
+			}
+			return page(`{"token_id":"E","status":"CLOSED"}`, ""), 200
+		}
+		return `{}`, 400
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+
+	got, trunc, err := c.FetchAllPositionsCapped(context.Background(), "0xW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trunc {
+		t.Error("unexpected truncation")
+	}
+	var ids []string
+	for _, p := range got {
+		ids = append(ids, p.TokenID)
+	}
+	if want := "A,B,C,D,E"; strings.Join(ids, ",") != want {
+		t.Errorf("token ids = %v, want %s (deduped, all four statuses, cursor followed)", ids, want)
+	}
+	for _, q := range s.queries {
+		if q["user"] != "0xW" {
+			t.Errorf("query missing user: %v", q)
+		}
+	}
+}
+
+func TestFetchAllPositionsErrorPropagates(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if q["status"] == "CLOSED" {
+			return `{"error":"nope"}`, 400
+		}
+		return page("", ""), 200
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	if _, _, err := c.FetchAllPositionsCapped(context.Background(), "0xW"); err == nil {
+		t.Fatal("expected error when one status fetch fails (must not silently drop CLOSED)")
+	}
+}
+
+func TestFetchPagedTruncatesAtCap(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		return page(`{"token_id":"X"},{"token_id":"Y"}`, "more"), 200
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	rows, trunc, err := fetchPaged[Position](context.Background(), c, "/v2/positions", map[string][]string{"user": {"w"}}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || !trunc {
+		t.Errorf("rows=%d truncated=%v, want 3 rows and truncated", len(rows), trunc)
+	}
+}
+
+func TestFetchUserTradesSinceStopsAtBoundAndSendsTakerOnly(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if q["cursor"] == "" {
+			return page(`{"timestamp":300},{"timestamp":200}`, "c2"), 200
+		}
+		return page(`{"timestamp":100},{"timestamp":50}`, ""), 200
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	trades, trunc, err := c.FetchUserTradesSince(context.Background(), "0xW", false, 150, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trades) != 2 || trunc {
+		t.Errorf("got %d trades truncated=%v, want 2 trades (300, 200)", len(trades), trunc)
+	}
+	if len(s.queries) != 2 || s.queries[0]["taker_only"] != "false" {
+		t.Errorf("queries = %v, want taker_only=false", s.queries)
+	}
+}
+
+func TestFetchUserTradesSinceRowCap(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		return page(`{"timestamp":300},{"timestamp":299}`, "more"), 200
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	trades, trunc, err := c.FetchUserTradesSince(context.Background(), "0xW", true, 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trades) != 3 || !trunc {
+		t.Errorf("got %d trades truncated=%v, want 3 and truncated", len(trades), trunc)
+	}
+}
+
+func TestV2ParamNamesMarketEndpoints(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		switch path {
+		case "/v2/trades":
+			return page(`{"proxy_wallet":"0xA","token_id":"T","condition_id":"0xC","size":10,"price":0.4,"timestamp":5,"side":"BUY"}`, ""), 200
+		case "/v2/oi":
+			return page(`{"condition_id":"0xC","value":1234.5}`, ""), 200
+		case "/v2/holders":
+			return page(`{"token_id":"T","holders":[{"proxy_wallet":"0xA","amount":9}]}`, ""), 200
+		case "/v2/positions":
+			return page(`{"token_id":"T","condition_id":"0xC","current_size":7,"avg_price":0.3}`, ""), 200
+		}
+		return `{}`, 404
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	ctx := context.Background()
+
+	trades, err := c.FetchTrades(ctx, "0xC", 50)
+	if err != nil || len(trades) != 1 || trades[0].ProxyWallet != "0xA" || trades[0].TokenID != "T" {
+		t.Fatalf("FetchTrades = %+v, %v", trades, err)
+	}
+	oi, err := c.FetchOpenInterest(ctx, "0xC")
+	if err != nil || oi != 1234.5 {
+		t.Fatalf("FetchOpenInterest = %v, %v", oi, err)
+	}
+	groups, err := c.FetchHolders(ctx, "0xC", 50)
+	if err != nil || len(groups) != 1 || groups[0].Token != "T" || groups[0].Holders[0].ProxyWallet != "0xA" {
+		t.Fatalf("FetchHolders = %+v, %v", groups, err)
+	}
+	pos, err := c.FetchPositions(ctx, "0xA", "0xC")
+	if err != nil || len(pos) != 1 || pos[0].CurrentSize != 7 {
+		t.Fatalf("FetchPositions = %+v, %v", pos, err)
+	}
+	for _, q := range s.queries {
+		if q["condition"] != "0xC" && q["user"] == "" {
+			t.Errorf("market endpoint did not send condition=: %v", q)
+		}
+	}
+}

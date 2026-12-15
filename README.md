@@ -57,7 +57,7 @@ Prints a one-shot summary of a wallet's **realized P&L** and **win rate by entry
 - **Resolved** = the market reports `closed=true` (CLOB). Markets that are past their listed end date but still accepting orders are *not* counted — Polymarket has not settled them.
 - **Realized P&L per position** = `realizedPnl + cashPnl` (profit locked in from earlier sells, plus the settled value of shares held to resolution). The total is the sum across resolved positions.
 - **Win** = a resolved position with positive total P&L. Buckets group positions by entry price (`avgPrice`) into deciles, so you can see whether buying cheap longshots or expensive favorites tends to pay off for this wallet.
-- All positions are pulled via `/positions?sizeThreshold=0` (so sold/settled positions aren't hidden); resolution is checked once per unique market, concurrently.
+- All positions are pulled via `/v2/positions` (OPEN, REDEEMABLE, REDEEMABLE_LOST and CLOSED, deduped by `token_id`, so sold/settled/unredeemed-loser positions aren't hidden); resolution is checked with batched Gamma lookups (100 markets per request).
 - **ROI** = total realized P&L ÷ estimated total invested (`avgPrice × totalBought` summed over resolved positions).
 
 ### `compare <wallet> <wallet> [wallet…]`
@@ -84,7 +84,7 @@ The tracker scouts whales for you. Every wallet that trips a whale alert is scre
 
 ```json
 {
-  "wallets": {
+  "whales": {
     "0xa1b2…": {
       "wallet": "0xa1b2…",
       "verdict": "WATCH",
@@ -96,9 +96,23 @@ The tracker scouts whales for you. Every wallet that trips a whale alert is scre
       "addedAt": "2026-07-03T18:00:00Z",
       "updatedAt": "2026-07-03T18:00:00Z"
     }
+  },
+  "sharps": {
+    "0xc3d4…": {
+      "wallet": "0xc3d4…",
+      "status": "sharp",
+      "score": 3,
+      "metrics": { "entries": 64, "edge": 0.081, "pValue": 0.0004, "roi": 0.19, "maxDrawdown": 0.14, "…": "…" },
+      "signals": ["positive_clv", "niche", "contested_prices"],
+      "triggeredBy": "Will X happen by Y?",
+      "addedAt": "2026-07-03T18:00:00Z",
+      "checkedAt": "2026-07-03T18:00:00Z"
+    }
   }
 }
 ```
+
+The file has two sections: **`whales`** (the WATCH verdicts above) and **`sharps`** (wallets that pass the [sharp filter](#sharp-wallet-filter)). A wallet can be in both. The pre-sharps layout (top-level `"wallets"`) is refused with an error instead of being overwritten: rename that key to `"whales"` or delete the file.
 
 - `watchlist.json` is created automatically on first run (and is gitignored — it's your local research).
 - New additions are announced on stdout: `[scout] added 0xa1b2… to watchlist.json — $+12480.55 P&L, 61% win rate, 142 resolved bets (…)`. With Discord notifications configured, each new addition is also pushed as a gold embed with the wallet's stats and a ready-to-copy `track --wallet=…` command.
@@ -106,6 +120,52 @@ The tracker scouts whales for you. Every wallet that trips a whale alert is scre
 - Evaluations run serially in the background and never delay alerts. Disable with `"auto_scout": false` or `PT_AUTO_SCOUT=false`.
 
 Workflow: leave `./polytracker track` running → review `watchlist.json` → deep-dive candidates with `compare` / `wallet-history` → follow the best live with `track --wallet=…`.
+
+### Sharp wallet filter
+
+Whales are found by trade size; **sharps** are found by evidence of skill. Every wallet that trips an alert, is profitable, and has at least `sharp.min_positions` positions is run through the filter in the background (same serial queue as the whale evaluation, so it never delays alerts). A wallet is saved to the `sharps` section **only if all of A pass and no B rule trips**. If any API call fails or a rule's data is unavailable, the wallet is **not** saved (it is retried later). Hitting a history cap is different: the wallet is judged on what could be fetched and the entry is marked `"truncated": true`.
+
+**A. Required — all must pass** (every threshold is in `settings.json` under `sharp`):
+
+| Rule | Default |
+|---|---|
+| Resolved entries | ≥ 30 |
+| Edge = mean(outcome − entry price) | > 0 |
+| One-sided z-test p-value | < 0.01 |
+| ROI | > 5% |
+| Max drawdown | ≤ 25% |
+| Profit, last 90 days | > 0 |
+| Profit, all time (open losers included) | > 0 |
+| Category record | ≥ 20 markets and ≥ $500 at risk in **one** category |
+
+**B. Disqualifiers — any one rejects:** market maker (> 10 fills per market, or ≥ 50% resting fills and either both sides filled in ≥ `mm_both_sides_markets` markets or ≥ 100 fills/day), bot (> 200 fills/day, or ≥ 50% of fills in 5/15-minute crypto markets), hedger (both outcomes bought in ≥ 50% of markets), sniper (> 50% of entries within 60 min of close), concentration (one trade or one market ≥ 50% of profit), inactive (no trade for 14 days), rebate farmer (rebates > 0 and ≥ trading profit).
+
+Entries priced ≥ $0.90 do not count toward the record (they are excluded, not disqualifying). Only entries in markets that have **resolved** count; resolution and the per-token outcome come from Gamma `outcomePrices`, not from a position's status.
+
+**C. Supporting signals** (score 0–5, recorded as `score` / `signals`, never block a save): positive closing-line value (sampled from `/v2/prices-history`), limit orders, a niche, contested entry prices, profitable in most weeks.
+
+**Interpretations** where the spec was silent (all configurable): the entry is one position per outcome token at its `avg_price`; ROI = Σ total P&L / Σ (avg price × shares); drawdown = peak-to-trough cumulative P&L ÷ (peak P&L + peak capital deployed at once); 90-day profit attributes each position's lifetime P&L to the day of its last activity; "resting fill share" = 1 − taker rows / all rows over the same window; fills/day divides by days with at least one trade. The z-test treats entries as independent, but entries in one event are correlated, so p is optimistic.
+
+**Re-checks:** saved sharps are re-evaluated on startup and every `sharp.recheck_interval` (24h). A wallet that stops qualifying is **never deleted**: it stays with `"status": "failing"` and `failedRules` explaining why, is printed (`[sharp] … no longer qualifies`), and is pushed to Discord. Delete it yourself if you agree. An API error during a re-check changes nothing.
+
+### Copy rules (section D)
+
+Applied to alerts, not to saving. Each alert gets a `copy` block (printed, logged, and added to the Discord embed) with a verdict — **COPY** (all checks pass), **SKIP** (any fails), **UNKNOWN** (none fail but some can't be checked, e.g. the wallet was never sharp-evaluated; unknown is never shown as pass):
+
+| Check | Rule |
+|---|---|
+| `sharp_wallet` | wallet is in `sharps` and not failing (this screens out hedgers, bots, makers and lucky streaks) |
+| `niche_specialist` | the wallet's niche signal is on (copy specialists, not volume leaders) |
+| `category_win_rate` | ≥ 60% win rate over ≥ 100 entries in one category |
+| `market_liquidity` | market liquidity ≥ $50k (Gamma `liquidityNum`) |
+| `not_hedging` | the wallet does not also hold the opposite outcome (early arb / hedge) |
+| `signal_age` | the trade is ≤ 45 s old |
+
+The alert also prints a suggested size — `copy.bankroll_usd × copy.copy_fraction`, a fixed share of **your** bankroll, never the whale's size — plus two manual reminders: hold to resolution by default (exit on your own signal), and ask what the wallet's information source is.
+
+By default alerts are only annotated. Set `copy.gate: true` (or `PT_COPY_GATE=true`) to drop alerts whose verdict is not COPY.
+
+**Known conflict — poll interval vs. the 45-second rule:** `poll_interval` is 60s by default and a poll sees trades up to a minute old, so many alerts will already fail `signal_age` (and the first cycle after startup replays older trades). The spec's suggested fix — a faster poll for saved sharps only — is **not built**; lower `poll_interval` or ask for it.
 
 ---
 
@@ -171,7 +231,21 @@ All settings live in **`settings.json`** alongside the binary. Edit this file to
 | `score_ref_days` | `30` | Imminence horizon: the time sub-score is 1.0 at 0 days to resolution and falls to 0 at this many days out. |
 | `min_score` | `0` | Signal filter: drop flagged trades whose composite `signalScore` (0–100) is below this. `0` disables (alerts still annotated). |
 | `auto_scout` | `true` | Background-evaluate whale wallets seen in `track` mode and persist WATCH verdicts to the watchlist. |
-| `watchlist_file` | `"watchlist.json"` | Where auto-scout saves watch-worthy wallets. Created automatically if missing. |
+| `watchlist_file` | `"watchlist.json"` | Where auto-scout saves wallets (`whales` and `sharps` sections). Created automatically if missing. |
+| `sharp` | see below | Sharp-filter thresholds. Any key may be overridden individually; the rest keep their defaults. |
+| `sharp.enabled` | `true` | Run the sharp filter inside auto-scout. `PT_SHARP_ENABLED` overrides. |
+| `sharp.min_positions` | `30` | Prefilter: skip the full evaluation for wallets with fewer positions (or non-positive blended P&L). |
+| `sharp.min_resolved` / `min_edge` / `max_p_value` / `min_roi` / `max_drawdown` | `30` / `0` / `0.01` / `0.05` / `0.25` | Section A thresholds. |
+| `sharp.category_min_markets` / `category_min_at_risk` | `20` / `500` | One category needs this many markets and this many dollars at risk. |
+| `sharp.max_entry_price` | `0.90` | Entries at or above this price do not count toward the record. |
+| `sharp.mm_trades_per_bet` / `mm_resting_share` / `mm_both_sides_markets` / `mm_fills_per_day` | `10` / `0.5` / `1` / `100` | Market-maker rule. `mm_both_sides_markets` is the spec's missing "both sides" threshold. |
+| `sharp.bot_fills_per_day` / `bot_short_crypto_share` | `200` / `0.5` | Bot rule. |
+| `sharp.hedger_share` / `sniper_share` / `sniper_window_minutes` / `concentration_share` / `inactive_days` | `0.5` / `0.5` / `60` / `0.5` / `14` | Other disqualifiers. |
+| `sharp.trade_lookback_days` / `max_trade_rows` / `profit_window_days` / `recheck_interval` | `30` / `3000` / `90` / `"24h"` | Data windows, per-variant fill row cap, recent-profit window, re-check cadence. |
+| `sharp.clv_sample_size`, `limit_order_share`, `niche_share`, `contested_*`, `weekly_win_share`, `min_weeks` | see `sharp_config.go` | Section C signals. |
+| `copy.gate` | `false` | Drop alerts whose copy verdict is not COPY. Off = annotate only. `PT_COPY_GATE` overrides. |
+| `copy.bankroll_usd` / `copy_fraction` | `0` / `0.02` | Your bankroll and the fixed share to copy with. `PT_BANKROLL_USD` overrides. |
+| `copy.min_win_rate` / `min_trades` / `min_liquidity` / `max_signal_age` | `0.60` / `100` / `50000` / `"45s"` | Section D thresholds. |
 | `discord_webhook_url` | `""` | Discord webhook to push each whale alert to as a rich embed. Empty disables. **Secret** — safe in `settings.json` (gitignored), never logged or printed. |
 | `gamma_base_url` | `"https://gamma-api.polymarket.com"` | Gamma API base URL |
 | `data_base_url` | `"https://data-api.polymarket.com"` | Data API base URL |
@@ -206,6 +280,9 @@ For containerized deployments, every setting can be overridden via environment v
 | `PT_MIN_SCORE` | `min_score` |
 | `PT_AUTO_SCOUT` | `auto_scout` |
 | `PT_WATCHLIST_FILE` | `watchlist_file` |
+| `PT_SHARP_ENABLED` | `sharp.enabled` |
+| `PT_BANKROLL_USD` | `copy.bankroll_usd` |
+| `PT_COPY_GATE` | `copy.gate` |
 | `PT_DISCORD_WEBHOOK` | `discord_webhook_url` |
 | `PT_GAMMA_URL` | `gamma_base_url` |
 | `PT_DATA_URL` | `data_base_url` |
@@ -242,7 +319,7 @@ Every 60s per market (reusing the OI from the last refresh):
   │       ├─ Current midpoint price (CLOB API)
   │       ├─ Order book depth — top 5 bid/ask levels (CLOB API)
   │       ├─ Top holder check — is this wallet already a major holder? (Data API)
-  │       └─ Open/close classification — open, add, reduce, or close? (Data API /positions)
+  │       └─ Open/close classification — open, add, reduce, or close? (Data API /v2/positions)
   │       → Compute composite signalScore (size/room/time/action); drop if below min_score
   └─ Write structured JSON alert to the session log file + readable summary to stdout
 ```
@@ -320,7 +397,7 @@ Each whale trade is recorded two ways: a single-line structured JSON object (one
 
 - `priceRoom` — distance from the trade's entry price to certain resolution (`1 - price`). A 0.92 entry has `0.08` of room; lower = weaker signal.
 - `timeToResolutionDays` — days until the market's resolution date (from Gamma `endDate`). Omitted when the date is unknown. Negative means already past resolution.
-- `positionAction` — whether the trade `OPEN`ed, `INCREASE`d, `REDUCE`d, or `CLOSE`d the wallet's holding of that token (`UNKNOWN` if the positions lookup failed). Derived by comparing the trade against the wallet's current `/positions` snapshot. `walletAvgPrice` / `walletRealizedPnl` / `walletPositionSize` give the wallet's standing in that token. **Note:** the snapshot is read at alert time, not trade time, so classification can be off for wallets trading the same token several times within one poll interval.
+- `positionAction` — whether the trade `OPEN`ed, `INCREASE`d, `REDUCE`d, or `CLOSE`d the wallet's holding of that token (`UNKNOWN` if the positions lookup failed). Derived by comparing the trade against the wallet's current `/v2/positions` snapshot. `walletAvgPrice` / `walletRealizedPnl` / `walletPositionSize` give the wallet's standing in that token. **Note:** the snapshot is read at alert time, not trade time, so classification can be off for wallets trading the same token several times within one poll interval.
 - `walletStats` — the trading wallet's overall track record: total P&L (realized + unrealized) and win rate across all its Polymarket positions (positions with ~zero P&L are excluded from the win-rate sample). Fetched best-effort per wallet and cached for 1 hour, so repeat alerts from the same whale are free. Omitted when the lookup fails. This is the fastest way to judge whether a whale is worth copying: a big bet from a 60%-win-rate, +$50k wallet means far more than the same bet from a chronic loser. The stdout summary shows it as `Whale track record`, alongside `Current midpoint` (with drift since the whale's entry) so you can see whether the price has already run away from the whale's entry before you copy.
 - `signalScore` — composite 0–100 strength, a weighted blend of four normalized sub-signals (`scoreBreakdown`, each 0–1): **size** (`tradeToOiRatio`, saturating at `score_ref_ratio`), **room** (`priceRoom`), **time** (imminence: 1.0 when resolving now, 0 at `score_ref_days` or beyond — insider bets cluster near imminent events; unknown date → neutral 0.5, past resolution → 0), and **action** (`positionAction`: open 1.0 → close 0.1, unknown 0.5). Weights come from `score_weights` (auto-normalized). Tune the weights/refs to match what you consider a strong signal; set `min_score` to drop everything below a cutoff.
 
@@ -336,7 +413,12 @@ polytracker/
 ├── api.go           HTTP client for Gamma, Data, and CLOB APIs (retry + backoff)
 ├── detector.go      Threshold detection, trade dedup, signal filters, scoring, enrichment
 ├── history.go       wallet-history + compare commands: realized P&L, win rate, ROI
-├── scout.go         Auto-scout: background whale evaluation + watchlist.json persistence
+├── scout.go         Auto-scout: background whale + sharp evaluation, watchlist.json (whales/sharps) persistence
+├── sharp.go         Sharp filter rules A/B/C (pure, stdlib only)
+├── sharp_config.go  Every sharp-filter and copy-rule threshold, with the spec's defaults
+├── sharp_fetch.go   Gathers a wallet's v2 positions/fills/rebates/Gamma data for the filter
+├── gamma.go         Batched Gamma lookups: resolution, outcome prices, close time, tags
+├── copyrules.go     Section D copy rules applied to alerts
 ├── alerter.go       Structured JSON alert output via slog
 ├── ui.go            Terminal spinner for slow startup phases
 ├── settings.json    Configuration file (edit this)
@@ -347,11 +429,13 @@ polytracker/
 
 | API | Base URL | Endpoints | Auth |
 |-----|----------|-----------|------|
-| **Gamma** (market discovery) | `gamma-api.polymarket.com` | `GET /markets` | None |
-| **Data** (trades & analytics) | `data-api.polymarket.com` | `GET /trades`, `GET /oi`, `GET /holders`, `GET /positions` | None |
+| **Gamma** (market discovery, resolution, tags) | `gamma-api.polymarket.com` | `GET /markets` | None |
+| **Data v2** (trades & analytics) | `data-api.polymarket.com` | `GET /v2/trades`, `/v2/oi`, `/v2/holders`, `/v2/positions`, `/v2/activity`, `/v2/prices-history` | None |
 | **CLOB** (pricing & order book) | `clob.polymarket.com` | `GET /midpoint`, `GET /book` | None |
 
 All endpoints are public and require no authentication.
+
+**Data API v1 is retired** (it answers `410`); everything uses `/v2`: responses are wrapped as `{data, pagination}`, fields are snake_case, paging is cursor-only (`offset` and `market` return 400; use `cursor` and `condition`), and `/v2/trades` defaults to `taker_only=true`.
 
 ### Rate Limiting
 

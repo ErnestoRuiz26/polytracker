@@ -350,11 +350,11 @@ func TestSetWalletCheckpoint(t *testing.T) {
 
 func TestComputeWalletStats(t *testing.T) {
 	positions := []Position{
-		{RealizedPnl: 100, CashPnl: 0},   // win
-		{RealizedPnl: 0, CashPnl: -40},   // loss
-		{RealizedPnl: 25, CashPnl: 25},   // win
-		{RealizedPnl: 0, CashPnl: 0},     // undecided — excluded from win rate
-		{RealizedPnl: 0.005, CashPnl: 0}, // below minDecidedPnl — undecided
+		{TotalPnL: 100},   // win
+		{TotalPnL: -40},   // loss
+		{TotalPnL: 50},    // win
+		{TotalPnL: 0},     // undecided — excluded from win rate
+		{TotalPnL: 0.005}, // below minDecidedPnl — undecided
 	}
 	s := computeWalletStats(positions)
 	if s.Positions != 5 {

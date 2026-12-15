@@ -139,17 +139,17 @@ func TestScoutConsiderDedupes(t *testing.T) {
 
 func TestScoutMarkScoutedExpiry(t *testing.T) {
 	s := scoutForTest(t)
-	if !s.markScouted("0xw") {
+	if !s.markScouted(jobWhale, "0xw") {
 		t.Fatal("first mark should succeed")
 	}
-	if s.markScouted("0xw") {
+	if s.markScouted(jobWhale, "0xw") {
 		t.Error("second mark within TTL should fail")
 	}
 	// Age the record past the TTL; the wallet becomes due again.
 	s.mu.Lock()
-	s.scouted["0xw"] = time.Now().Add(-rescoutAfter - time.Minute)
+	s.scouted[scoutKey(jobWhale, "0xw")] = time.Now().Add(-rescoutAfter - time.Minute)
 	s.mu.Unlock()
-	if !s.markScouted("0xw") {
+	if !s.markScouted(jobWhale, "0xw") {
 		t.Error("mark after TTL should succeed")
 	}
 }

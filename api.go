@@ -167,19 +167,100 @@ func (c *Client) FetchActiveMarkets(ctx context.Context, maxMarkets int) ([]Mark
 }
 
 // ---------------------------------------------------------------------------
-// Data API
+// Data API (v2)
+//
+// Data API v1 was retired (HTTP 410). v2 differences that shape this code:
+//   - every response is wrapped as {"data": [...], "pagination": {...}};
+//   - paging is cursor-only: sending "offset" (or the old "market" param,
+//     now "condition") returns HTTP 400;
+//   - fields are snake_case and timestamps are epoch seconds;
+//   - /v2/trades defaults to taker_only=true, limit max 1000.
 // ---------------------------------------------------------------------------
 
-// FetchTrades retrieves recent trades for a market by condition ID.
+const (
+	dataPageLimit = 1000 // /v2/trades page max
+	// positionsPageLimit is how many position rows to request per page.
+	positionsPageLimit = 500
+	// maxPositionsTotal caps the total pulled per wallet so a hyperactive
+	// wallet can't paginate forever. Hitting the cap is reported as truncated.
+	maxPositionsTotal = 5000
+)
+
+// positionStatuses are the /v2/positions statuses fetched for a full wallet
+// view. CLOSED alone misses unredeemed losers and overstates skill; the API's
+// status filter is not strictly exclusive, so results are deduped by token_id.
+var positionStatuses = []string{"OPEN", "REDEEMABLE", "REDEEMABLE_LOST", "CLOSED"}
+
+// pageInfo is the v2 pagination envelope. NextCursor is null on the last page.
+type pageInfo struct {
+	HasMore    bool    `json:"has_more"`
+	NextCursor *string `json:"next_cursor"`
+}
+
+// pagedResponse is the v2 {data, pagination} wrapper.
+type pagedResponse[T any] struct {
+	Data       []T      `json:"data"`
+	Pagination pageInfo `json:"pagination"`
+}
+
+// fetchPage GETs one v2 page and returns its rows plus the next cursor ("" when
+// there are no more pages). params must not contain "offset".
+func fetchPage[T any](ctx context.Context, c *Client, path string, params url.Values, cursor string) ([]T, string, error) {
+	q := url.Values{}
+	for k, v := range params {
+		q[k] = v
+	}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	endpoint := fmt.Sprintf("%s%s?%s", c.dataURL, path, q.Encode())
+
+	var resp pagedResponse[T]
+	if err := c.getJSON(ctx, endpoint, &resp); err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if resp.Pagination.NextCursor != nil {
+		next = *resp.Pagination.NextCursor
+	}
+	return resp.Data, next, nil
+}
+
+// fetchPaged follows next_cursor until it is null or maxItems rows are held.
+// truncated reports that more data existed beyond the cap. On error the rows
+// gathered so far are returned alongside it.
+func fetchPaged[T any](ctx context.Context, c *Client, path string, params url.Values, maxItems int) (rows []T, truncated bool, err error) {
+	cursor := ""
+	for {
+		page, next, err := fetchPage[T](ctx, c, path, params, cursor)
+		if err != nil {
+			return rows, false, err
+		}
+		rows = append(rows, page...)
+		if len(rows) >= maxItems {
+			if len(rows) > maxItems || next != "" {
+				truncated = true
+			}
+			return rows[:min(len(rows), maxItems)], truncated, nil
+		}
+		if next == "" || len(page) == 0 {
+			return rows, false, nil
+		}
+		cursor = next
+	}
+}
+
+// FetchTrades retrieves one page of recent trades for a market by condition ID.
+// taker_only=false so maker-side fills of the market are included, matching
+// the all-fills behaviour of the retired v1 endpoint.
 func (c *Client) FetchTrades(ctx context.Context, conditionID string, limit int) ([]Trade, error) {
 	params := url.Values{
-		"market": {conditionID},
-		"limit":  {strconv.Itoa(limit)},
+		"condition":  {conditionID},
+		"limit":      {strconv.Itoa(min(limit, dataPageLimit))},
+		"taker_only": {"false"},
 	}
-	endpoint := fmt.Sprintf("%s/trades?%s", c.dataURL, params.Encode())
-
-	var trades []Trade
-	if err := c.getJSON(ctx, endpoint, &trades); err != nil {
+	trades, _, err := fetchPage[Trade](ctx, c, "/v2/trades", params, "")
+	if err != nil {
 		return nil, fmt.Errorf("fetch trades for %s: %w", shortID(conditionID), err)
 	}
 	return trades, nil
@@ -188,16 +269,11 @@ func (c *Client) FetchTrades(ctx context.Context, conditionID string, limit int)
 // FetchOpenInterest returns the OI value (USD) for a single market.
 // Returns 0 if the market has no OI data.
 func (c *Client) FetchOpenInterest(ctx context.Context, conditionID string) (float64, error) {
-	params := url.Values{
-		"market": {conditionID},
-	}
-	endpoint := fmt.Sprintf("%s/oi?%s", c.dataURL, params.Encode())
-
-	var results []OpenInterest
-	if err := c.getJSON(ctx, endpoint, &results); err != nil {
+	params := url.Values{"condition": {conditionID}}
+	results, _, err := fetchPage[OpenInterest](ctx, c, "/v2/oi", params, "")
+	if err != nil {
 		return 0, fmt.Errorf("fetch OI for %s: %w", shortID(conditionID), err)
 	}
-
 	if len(results) == 0 {
 		return 0, nil
 	}
@@ -210,76 +286,139 @@ func (c *Client) FetchHolders(ctx context.Context, conditionID string, limit int
 		limit = 20 // API cap
 	}
 	params := url.Values{
-		"market": {conditionID},
-		"limit":  {strconv.Itoa(limit)},
+		"condition": {conditionID},
+		"limit":     {strconv.Itoa(limit)},
 	}
-	endpoint := fmt.Sprintf("%s/holders?%s", c.dataURL, params.Encode())
-
-	var groups []HolderGroup
-	if err := c.getJSON(ctx, endpoint, &groups); err != nil {
+	groups, _, err := fetchPage[HolderGroup](ctx, c, "/v2/holders", params, "")
+	if err != nil {
 		return nil, fmt.Errorf("fetch holders for %s: %w", shortID(conditionID), err)
 	}
 	return groups, nil
 }
 
-// FetchPositions returns a wallet's current token positions for a single
-// market. The market filter keeps the payload to the one (or two) outcome
-// tokens rather than the wallet's entire book.
+// FetchPositions returns a wallet's open token positions for a single market.
+// The condition filter keeps the payload to the one (or two) outcome tokens
+// rather than the wallet's entire book.
 func (c *Client) FetchPositions(ctx context.Context, walletAddress, conditionID string) ([]Position, error) {
 	params := url.Values{
-		"user":   {walletAddress},
-		"market": {conditionID},
+		"user":      {walletAddress},
+		"condition": {conditionID},
+		"status":    {"OPEN"},
 	}
-	endpoint := fmt.Sprintf("%s/positions?%s", c.dataURL, params.Encode())
-
-	var positions []Position
-	if err := c.getJSON(ctx, endpoint, &positions); err != nil {
+	positions, _, err := fetchPage[Position](ctx, c, "/v2/positions", params, "")
+	if err != nil {
 		return nil, fmt.Errorf("fetch positions for %s: %w", shortID(walletAddress), err)
 	}
 	return positions, nil
 }
 
-// positionsPageLimit is how many position rows to request per page, and
-// maxPositionsTotal caps the total pulled so a hyperactive wallet can't make
-// wallet-history paginate forever.
-const (
-	positionsPageLimit = 500
-	maxPositionsTotal  = 5000
-)
-
 // FetchAllPositions returns every position for a wallet across all markets,
-// including resolved/closed ones. sizeThreshold=0 surfaces positions whose
-// share balance has gone to zero (sold or settled), which the default endpoint
-// hides. Paginates by offset until exhausted or maxPositionsTotal is reached.
+// including resolved/closed ones. See FetchAllPositionsCapped for truncation.
 func (c *Client) FetchAllPositions(ctx context.Context, walletAddress string) ([]Position, error) {
-	var all []Position
-	offset := 0
+	positions, _, err := c.FetchAllPositionsCapped(ctx, walletAddress)
+	return positions, err
+}
 
-	for {
+// FetchAllPositionsCapped fetches OPEN, REDEEMABLE, REDEEMABLE_LOST and CLOSED
+// positions (one cursor-paged pass per status) and dedupes by token_id.
+// truncated is true when the maxPositionsTotal cap stopped the fetch early, so
+// callers can judge the history they got but flag it as partial.
+func (c *Client) FetchAllPositionsCapped(ctx context.Context, walletAddress string) (all []Position, truncated bool, err error) {
+	seen := make(map[string]struct{})
+	for _, status := range positionStatuses {
 		params := url.Values{
-			"user":          {walletAddress},
-			"sizeThreshold": {"0"},
-			"limit":         {strconv.Itoa(positionsPageLimit)},
-			"offset":        {strconv.Itoa(offset)},
+			"user":   {walletAddress},
+			"status": {status},
+			"limit":  {strconv.Itoa(positionsPageLimit)},
 		}
-		endpoint := fmt.Sprintf("%s/positions?%s", c.dataURL, params.Encode())
-
-		var page []Position
-		if err := c.getJSON(ctx, endpoint, &page); err != nil {
-			return all, fmt.Errorf("fetch positions for %s offset=%d: %w", shortID(walletAddress), offset, err)
+		rows, trunc, err := fetchPaged[Position](ctx, c, "/v2/positions", params, maxPositionsTotal)
+		if err != nil {
+			return all, truncated, fmt.Errorf("fetch %s positions for %s: %w", status, shortID(walletAddress), err)
 		}
-
-		all = append(all, page...)
-		if len(page) < positionsPageLimit || len(all) >= maxPositionsTotal {
+		if trunc {
+			truncated = true
+		}
+		for _, p := range rows {
+			if _, dup := seen[p.TokenID]; dup {
+				continue
+			}
+			seen[p.TokenID] = struct{}{}
+			all = append(all, p)
+		}
+		if len(all) >= maxPositionsTotal {
+			truncated = true
+			all = all[:maxPositionsTotal]
 			break
 		}
-		offset += positionsPageLimit
 	}
+	return all, truncated, nil
+}
 
-	if len(all) > maxPositionsTotal {
-		all = all[:maxPositionsTotal]
+// FetchUserTrades returns one page of a wallet's trades (newest first) and the
+// cursor for the next page ("" when exhausted). Pass cursor "" for the first
+// page. takerOnly=false includes resting (maker) fills.
+func (c *Client) FetchUserTrades(ctx context.Context, walletAddress string, limit int, cursor string, takerOnly bool) ([]Trade, string, error) {
+	params := url.Values{
+		"user":       {walletAddress},
+		"limit":      {strconv.Itoa(min(limit, dataPageLimit))},
+		"taker_only": {strconv.FormatBool(takerOnly)},
 	}
-	return all, nil
+	trades, next, err := fetchPage[Trade](ctx, c, "/v2/trades", params, cursor)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetch trades for user %s: %w", shortID(walletAddress), err)
+	}
+	return trades, next, nil
+}
+
+// FetchUserTradesSince pages a wallet's trades newest-first until it reaches
+// trades older than since (epoch seconds, 0 = no lower bound) or maxTrades
+// rows are held. truncated reports that the row cap, not the time bound,
+// ended the fetch.
+func (c *Client) FetchUserTradesSince(ctx context.Context, walletAddress string, takerOnly bool, since int64, maxTrades int) (trades []Trade, truncated bool, err error) {
+	cursor := ""
+	for {
+		page, next, err := c.FetchUserTrades(ctx, walletAddress, dataPageLimit, cursor, takerOnly)
+		if err != nil {
+			return nil, false, err
+		}
+		reachedBound := false
+		for _, t := range page {
+			if since > 0 && t.Timestamp < since {
+				reachedBound = true
+				break
+			}
+			trades = append(trades, t)
+		}
+		if reachedBound || next == "" || len(page) == 0 {
+			return trades, false, nil
+		}
+		if len(trades) >= maxTrades {
+			return trades[:maxTrades], true, nil
+		}
+		cursor = next
+	}
+}
+
+// Activity is one /v2/activity row. Only the fields sharp evaluation needs.
+type Activity struct {
+	Type      string  `json:"type"`
+	USDCSize  float64 `json:"usdc_size"`
+	Timestamp int64   `json:"timestamp"`
+}
+
+// FetchRebateActivity returns a wallet's MAKER_REBATE, TAKER_REBATE and REWARD
+// rows, capped at maxRows (truncated reports the cap was hit).
+func (c *Client) FetchRebateActivity(ctx context.Context, walletAddress string, maxRows int) ([]Activity, bool, error) {
+	params := url.Values{
+		"user":  {walletAddress},
+		"type":  {"MAKER_REBATE,TAKER_REBATE,REWARD"},
+		"limit": {strconv.Itoa(positionsPageLimit)},
+	}
+	rows, trunc, err := fetchPaged[Activity](ctx, c, "/v2/activity", params, maxRows)
+	if err != nil {
+		return nil, false, fmt.Errorf("fetch rebate activity for %s: %w", shortID(walletAddress), err)
+	}
+	return rows, trunc, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -317,22 +456,6 @@ func (c *Client) FetchOrderBook(ctx context.Context, tokenID string) (*OrderBook
 		return nil, fmt.Errorf("fetch book: %w", err)
 	}
 	return &book, nil
-}
-
-// FetchUserTrades retrieves recent trades for a specific user (wallet address).
-func (c *Client) FetchUserTrades(ctx context.Context, walletAddress string, limit, offset int) ([]Trade, error) {
-	params := url.Values{
-		"user":   {walletAddress},
-		"limit":  {strconv.Itoa(limit)},
-		"offset": {strconv.Itoa(offset)},
-	}
-	endpoint := fmt.Sprintf("%s/trades?%s", c.dataURL, params.Encode())
-
-	var trades []Trade
-	if err := c.getJSON(ctx, endpoint, &trades); err != nil {
-		return nil, fmt.Errorf("fetch trades for user %s: %w", shortID(walletAddress), err)
-	}
-	return trades, nil
 }
 
 // FetchMarketByConditionID retrieves a single market from the CLOB API by its condition ID.
@@ -451,4 +574,25 @@ func (c *Client) doRequest(ctx context.Context, rawURL string, dest any) error {
 		return fmt.Errorf("decode JSON from %s: %w: %w", rawURL, err, errNonRetryable)
 	}
 	return nil
+}
+
+// PricePoint is one /v2/prices-history sample.
+type PricePoint struct {
+	Timestamp int64   `json:"timestamp"`
+	Price     float64 `json:"price"`
+}
+
+// FetchPriceHistory returns price samples for an outcome token between start
+// and end (epoch seconds; the API allows at most a 15-day range).
+func (c *Client) FetchPriceHistory(ctx context.Context, tokenID string, start, end int64) ([]PricePoint, error) {
+	params := url.Values{
+		"token_id": {tokenID},
+		"start":    {strconv.FormatInt(start, 10)},
+		"end":      {strconv.FormatInt(end, 10)},
+	}
+	pts, _, err := fetchPage[PricePoint](ctx, c, "/v2/prices-history", params, "")
+	if err != nil {
+		return nil, fmt.Errorf("fetch price history for %s: %w", shortID(tokenID), err)
+	}
+	return pts, nil
 }

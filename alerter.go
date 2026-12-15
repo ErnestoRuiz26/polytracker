@@ -87,6 +87,7 @@ func printSummary(alert WhaleTrade) {
 	if alert.Context.TimeToResolutionDays != 0 {
 		fmt.Printf("Resolves in:           %.1f days\n", alert.Context.TimeToResolutionDays)
 	}
+	printCopyAssessment(alert.Context.Copy)
 	b := alert.Context.ScoreBreakdown
 	fmt.Printf("Signal score:          %.0f/100 (size %.2f room %.2f time %.2f action %.2f)\n",
 		alert.Context.SignalScore, b["size"], b["room"], b["time"], b["action"])
@@ -110,4 +111,23 @@ func (a *Alerter) EmitSummary(marketsChecked, alertsEmitted int) {
 		"markets_checked", marketsChecked,
 		"alerts_emitted", alertsEmitted,
 	)
+}
+
+// printCopyAssessment prints the section D copy rules for an alert.
+func printCopyAssessment(c *CopyAssessment) {
+	if c == nil {
+		return
+	}
+	fmt.Printf("Copy verdict:          %s\n", c.Verdict)
+	for _, ch := range c.Checks {
+		fmt.Printf("  [%-7s] %-18s %s\n", ch.Status, ch.Rule, ch.Detail)
+	}
+	if c.SuggestedSizeUSD > 0 {
+		fmt.Printf("  Suggested size:      $%.2f (fixed share of your bankroll, not the whale's size)\n", c.SuggestedSizeUSD)
+	} else {
+		fmt.Printf("  Suggested size:      set copy.bankroll_usd to size by your own bankroll, not the whale's\n")
+	}
+	for _, g := range c.Guidance {
+		fmt.Printf("  * %s\n", g)
+	}
 }
