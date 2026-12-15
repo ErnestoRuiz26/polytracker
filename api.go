@@ -181,14 +181,20 @@ const (
 	dataPageLimit = 1000 // /v2/trades page max
 	// positionsPageLimit is how many position rows to request per page.
 	positionsPageLimit = 500
-	// maxPositionsTotal caps the total pulled per wallet so a hyperactive
-	// wallet can't paginate forever. Hitting the cap is reported as truncated.
-	maxPositionsTotal = 5000
 )
 
+// maxPositionsPerStatus caps the rows pulled per status pass. Each status has
+// its own cap so a huge non-closed set can never starve the CLOSED pass (or
+// vice versa). Hitting a cap is reported as truncated. A var only so tests can
+// shrink it.
+var maxPositionsPerStatus = 2500
+
 // positionStatuses are the /v2/positions statuses fetched for a full wallet
-// view. CLOSED alone misses unredeemed losers and overstates skill; the API's
-// status filter is not strictly exclusive, so results are deduped by token_id.
+// view. CLOSED alone misses unredeemed losers and overstates skill. Live, the
+// API's status filter is not strictly exclusive (OPEN, REDEEMABLE and
+// REDEEMABLE_LOST all return the same non-closed rows), so results are deduped
+// by token_id and a non-closed pass whose first page adds nothing new is
+// treated as an alias and abandoned early.
 var positionStatuses = []string{"OPEN", "REDEEMABLE", "REDEEMABLE_LOST", "CLOSED"}
 
 // pageInfo is the v2 pagination envelope. NextCursor is null on the last page.
@@ -251,13 +257,14 @@ func fetchPaged[T any](ctx context.Context, c *Client, path string, params url.V
 }
 
 // FetchTrades retrieves one page of recent trades for a market by condition ID.
-// taker_only=false so maker-side fills of the market are included, matching
-// the all-fills behaviour of the retired v1 endpoint.
+// taker_only=true: with false, every trade also returns one row per resting
+// (maker) leg under the same transaction hash, so a market maker on the other
+// side of a whale's trade would be flagged as the whale.
 func (c *Client) FetchTrades(ctx context.Context, conditionID string, limit int) ([]Trade, error) {
 	params := url.Values{
 		"condition":  {conditionID},
 		"limit":      {strconv.Itoa(min(limit, dataPageLimit))},
-		"taker_only": {"false"},
+		"taker_only": {"true"},
 	}
 	trades, _, err := fetchPage[Trade](ctx, c, "/v2/trades", params, "")
 	if err != nil {
@@ -320,38 +327,65 @@ func (c *Client) FetchAllPositions(ctx context.Context, walletAddress string) ([
 }
 
 // FetchAllPositionsCapped fetches OPEN, REDEEMABLE, REDEEMABLE_LOST and CLOSED
-// positions (one cursor-paged pass per status) and dedupes by token_id.
-// truncated is true when the maxPositionsTotal cap stopped the fetch early, so
-// callers can judge the history they got but flag it as partial.
+// positions (one cursor-paged pass per status, each with its own row cap) and
+// dedupes by token_id. Rows are requested newest activity first: the API's
+// default order is realized P&L descending, so a capped pull would otherwise
+// keep a wallet's best trades and overstate its skill. truncated is true when a
+// per-status cap stopped a pass early; callers judge the (recent) history they
+// got but flag it as partial.
 func (c *Client) FetchAllPositionsCapped(ctx context.Context, walletAddress string) (all []Position, truncated bool, err error) {
 	seen := make(map[string]struct{})
 	for _, status := range positionStatuses {
 		params := url.Values{
-			"user":   {walletAddress},
-			"status": {status},
-			"limit":  {strconv.Itoa(positionsPageLimit)},
+			"user":           {walletAddress},
+			"status":         {status},
+			"limit":          {strconv.Itoa(positionsPageLimit)},
+			"sort_by":        {"TIMESTAMP"},
+			"sort_direction": {"DESC"},
 		}
-		rows, trunc, err := fetchPaged[Position](ctx, c, "/v2/positions", params, maxPositionsTotal)
+		rows, trunc, err := fetchPositionsPass(ctx, c, params, status != "CLOSED", seen)
 		if err != nil {
 			return all, truncated, fmt.Errorf("fetch %s positions for %s: %w", status, shortID(walletAddress), err)
 		}
 		if trunc {
 			truncated = true
 		}
+		all = append(all, rows...)
+	}
+	return all, truncated, nil
+}
+
+// fetchPositionsPass pages one status, appending only token IDs not yet in
+// seen (which it updates). When abandonIfAlias is set and the first page adds
+// nothing new, the status is an alias of one already fetched and paging stops.
+func fetchPositionsPass(ctx context.Context, c *Client, params url.Values, abandonIfAlias bool, seen map[string]struct{}) (fresh []Position, truncated bool, err error) {
+	cursor, pulled := "", 0
+	for page := 0; ; page++ {
+		rows, next, err := fetchPage[Position](ctx, c, "/v2/positions", params, cursor)
+		if err != nil {
+			return fresh, false, err
+		}
+		added := 0
 		for _, p := range rows {
 			if _, dup := seen[p.TokenID]; dup {
 				continue
 			}
 			seen[p.TokenID] = struct{}{}
-			all = append(all, p)
+			fresh = append(fresh, p)
+			added++
 		}
-		if len(all) >= maxPositionsTotal {
-			truncated = true
-			all = all[:maxPositionsTotal]
-			break
+		if page == 0 && abandonIfAlias && len(rows) > 0 && added == 0 {
+			return fresh, false, nil
 		}
+		pulled += len(rows)
+		if next == "" || len(rows) == 0 {
+			return fresh, false, nil
+		}
+		if pulled >= maxPositionsPerStatus {
+			return fresh, true, nil
+		}
+		cursor = next
 	}
-	return all, truncated, nil
 }
 
 // FetchUserTrades returns one page of a wallet's trades (newest first) and the

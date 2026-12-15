@@ -123,7 +123,7 @@ Workflow: leave `./polytracker track` running → review `watchlist.json` → de
 
 ### Sharp wallet filter
 
-Whales are found by trade size; **sharps** are found by evidence of skill. Every wallet that trips an alert, is profitable, and has at least `sharp.min_positions` positions is run through the filter in the background (same serial queue as the whale evaluation, so it never delays alerts). A wallet is saved to the `sharps` section **only if all of A pass and no B rule trips**. If any API call fails or a rule's data is unavailable, the wallet is **not** saved (it is retried later). Hitting a history cap is different: the wallet is judged on what could be fetched and the entry is marked `"truncated": true`.
+Whales are found by trade size; **sharps** are found by evidence of skill. Every wallet that trips an alert, is profitable, and has at least `sharp.min_positions` positions is run through the filter in the background (same serial queue as the whale evaluation, so it never delays alerts). A wallet is saved to the `sharps` section **only if all of A pass and no B rule trips**. If any API call fails or a rule's data is unavailable, the wallet is **not** saved (it is retried later). Hitting a history cap is different: the wallet is judged on what could be fetched and the entry is marked `"truncated": true`. Positions are requested newest-activity-first (the API's default order is best realized P&L first, which would keep only a wallet's winners) with a separate 2,500-row cap per status pass, so a capped history is the wallet's most recent trades, losers included.
 
 **A. Required — all must pass** (every threshold is in `settings.json` under `sharp`):
 

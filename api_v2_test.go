@@ -198,9 +198,95 @@ func TestV2ParamNamesMarketEndpoints(t *testing.T) {
 	if err != nil || len(pos) != 1 || pos[0].CurrentSize != 7 {
 		t.Fatalf("FetchPositions = %+v, %v", pos, err)
 	}
+	if s.queries[0]["taker_only"] != "true" {
+		t.Errorf("market-mode trades must be taker-only (maker legs would be flagged as whales): %v", s.queries[0])
+	}
 	for _, q := range s.queries {
 		if q["condition"] != "0xC" && q["user"] == "" {
 			t.Errorf("market endpoint did not send condition=: %v", q)
 		}
+	}
+}
+
+// The live API orders positions by realized P&L (best first) unless told
+// otherwise, and its status filter is not exclusive: OPEN, REDEEMABLE and
+// REDEEMABLE_LOST all return the same non-closed rows.
+func TestFetchAllPositionsSendsNewestFirstSort(t *testing.T) {
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) { return page("", ""), 200 })
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	if _, _, err := c.FetchAllPositionsCapped(context.Background(), "0xW"); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.queries) != 4 {
+		t.Fatalf("expected one request per status, got %d", len(s.queries))
+	}
+	for _, q := range s.queries {
+		if q["sort_by"] != "TIMESTAMP" || q["sort_direction"] != "DESC" {
+			t.Errorf("positions must be requested newest-first, got %v", q)
+		}
+	}
+}
+
+func TestFetchAllPositionsAliasedStatusesStopAfterFirstPage(t *testing.T) {
+	nonClosed := page(`{"token_id":"A"},{"token_id":"B"}`, "next-page")
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if q["status"] == "CLOSED" {
+			return page(`{"token_id":"C"}`, ""), 200
+		}
+		if q["cursor"] != "" { // second page of the non-closed set
+			return page(`{"token_id":"D"}`, ""), 200
+		}
+		return nonClosed, 200 // live behaviour: every non-closed status returns the same rows
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	got, _, err := c.FetchAllPositionsCapped(context.Background(), "0xW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, p := range got {
+		ids = append(ids, p.TokenID)
+	}
+	if strings.Join(ids, ",") != "A,B,D,C" {
+		t.Errorf("ids = %v want A,B,D,C", ids)
+	}
+	// OPEN: 2 pages. REDEEMABLE / REDEEMABLE_LOST: 1 page each, abandoned as aliases. CLOSED: 1 page.
+	if len(s.queries) != 5 {
+		t.Errorf("requests = %d want 5 (aliased statuses must not be re-paged)", len(s.queries))
+	}
+}
+
+func TestFetchAllPositionsPerStatusCapDoesNotStarveClosed(t *testing.T) {
+	old := maxPositionsPerStatus
+	maxPositionsPerStatus = 3
+	defer func() { maxPositionsPerStatus = old }()
+
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if q["status"] == "CLOSED" {
+			return page(`{"token_id":"closed-1","status":"CLOSED"}`, ""), 200
+		}
+		// An endless non-closed set: always a full page and always another cursor.
+		n := len(q["cursor"])
+		return page(fmt.Sprintf(`{"token_id":"o%d-a"},{"token_id":"o%d-b"}`, n, n), q["cursor"]+"x"), 200
+	})
+	c := testClient(s.srv.URL)
+	defer c.Close()
+	got, trunc, err := c.FetchAllPositionsCapped(context.Background(), "0xW")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trunc {
+		t.Error("the capped non-closed pass must report truncated")
+	}
+	hasClosed := false
+	for _, p := range got {
+		if p.TokenID == "closed-1" {
+			hasClosed = true
+		}
+	}
+	if !hasClosed {
+		t.Error("CLOSED positions must still be fetched after a capped non-closed pass")
 	}
 }
