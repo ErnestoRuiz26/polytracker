@@ -136,8 +136,13 @@ func (c *Client) FetchActiveMarkets(ctx context.Context, maxMarkets int) ([]Mark
 			"active":          {"true"},
 			"closed":          {"false"},
 			"enableOrderBook": {"true"},
-			"limit":           {strconv.Itoa(limit)},
-			"offset":          {strconv.Itoa(offset)},
+			// Most-traded first. Gamma's default order is id ascending, i.e. the
+			// oldest (mostly long-dated, quiet) markets, so a capped pull would
+			// watch markets that almost never see a whale trade.
+			"order":     {"volume24hr"},
+			"ascending": {"false"},
+			"limit":     {strconv.Itoa(limit)},
+			"offset":    {strconv.Itoa(offset)},
 		}
 
 		endpoint := fmt.Sprintf("%s/markets?%s", c.gammaURL, params.Encode())

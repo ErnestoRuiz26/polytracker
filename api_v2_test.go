@@ -290,3 +290,66 @@ func TestFetchAllPositionsPerStatusCapDoesNotStarveClosed(t *testing.T) {
 		t.Error("CLOSED positions must still be fetched after a capped non-closed pass")
 	}
 }
+
+// The first CheckMarket of a market only seeds its checkpoint: backlog trades
+// (possibly hours old) must not alert. Trades after that do.
+func TestCheckMarketSkipsBacklogOnFirstCheck(t *testing.T) {
+	var mu sync.Mutex
+	rows := `{"proxy_wallet":"0xold","token_id":"t1","condition_id":"c1","size":10000,"price":0.5,"timestamp":100,"side":"BUY"}`
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if path != "/v2/trades" {
+			return `{}`, 404 // enrichment degrades gracefully
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return page(rows, ""), 200
+	})
+	cfg := defaults()
+	cfg.DataBaseURL, cfg.GammaBaseURL, cfg.CLOBBaseURL = s.srv.URL, s.srv.URL, s.srv.URL
+	cfg.RateLimitRPS = 0
+	d := NewDetector(NewClient(cfg), cfg)
+	tm := TrackedMarket{Market: Market{ConditionID: "c1"}, OI: 20000}
+
+	alerts, err := d.CheckMarket(context.Background(), tm)
+	if err != nil || len(alerts) != 0 {
+		t.Fatalf("first check: got %d alerts, err %v; want 0 (backlog)", len(alerts), err)
+	}
+
+	mu.Lock()
+	rows = `{"proxy_wallet":"0xnew","token_id":"t1","condition_id":"c1","size":10000,"price":0.5,"timestamp":200,"side":"BUY"},` + rows
+	mu.Unlock()
+	alerts, err = d.CheckMarket(context.Background(), tm)
+	if err != nil || len(alerts) != 1 || alerts[0].Trade.Wallet != "0xnew" {
+		t.Fatalf("second check: got %+v, err %v; want one alert for 0xnew", alerts, err)
+	}
+}
+
+// A market with no trades at its first check is still seeded, so its first
+// real trade alerts instead of being mistaken for backlog.
+func TestCheckMarketSeedsEmptyMarket(t *testing.T) {
+	var mu sync.Mutex
+	rows := ""
+	s := newV2Server(t, func(path string, q map[string]string) (string, int) {
+		if path != "/v2/trades" {
+			return `{}`, 404
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return page(rows, ""), 200
+	})
+	cfg := defaults()
+	cfg.DataBaseURL, cfg.GammaBaseURL, cfg.CLOBBaseURL = s.srv.URL, s.srv.URL, s.srv.URL
+	cfg.RateLimitRPS = 0
+	d := NewDetector(NewClient(cfg), cfg)
+	tm := TrackedMarket{Market: Market{ConditionID: "c1"}, OI: 20000}
+
+	if alerts, _ := d.CheckMarket(context.Background(), tm); len(alerts) != 0 {
+		t.Fatalf("empty first check alerted")
+	}
+	mu.Lock()
+	rows = `{"proxy_wallet":"0xnew","token_id":"t1","condition_id":"c1","size":10000,"price":0.5,"timestamp":200,"side":"BUY"}`
+	mu.Unlock()
+	if alerts, _ := d.CheckMarket(context.Background(), tm); len(alerts) != 1 {
+		t.Fatalf("got %d alerts after first real trade, want 1", len(alerts))
+	}
+}

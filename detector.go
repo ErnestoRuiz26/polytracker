@@ -290,14 +290,19 @@ func (d *Detector) CheckMarket(ctx context.Context, tm TrackedMarket) ([]WhaleTr
 	if err != nil {
 		return nil, fmt.Errorf("trades: %w", err)
 	}
-	if len(trades) == 0 {
+	// Filter to only trades newer than our last checkpoint. The first check of
+	// a market only seeds the checkpoint: the trades it returns are backlog
+	// (possibly hours old) and alerting on them would be stale noise.
+	d.mu.Lock()
+	lastSeen, seeded := d.seenMarket[condID]
+	if !seeded {
+		_, maxTS := newTradesSince(trades, 0)
+		d.seenMarket[condID] = maxTS
+	}
+	d.mu.Unlock()
+	if !seeded || len(trades) == 0 {
 		return nil, nil
 	}
-
-	// Filter to only trades newer than our last checkpoint.
-	d.mu.Lock()
-	lastSeen := d.seenMarket[condID]
-	d.mu.Unlock()
 
 	newTrades, maxTS := newTradesSince(trades, lastSeen)
 

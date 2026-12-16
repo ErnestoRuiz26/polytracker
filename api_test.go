@@ -129,3 +129,23 @@ func TestGetJSONFailFastOn4xx(t *testing.T) {
 		t.Errorf("server calls = %d, want 1 (no retry on 4xx)", got)
 	}
 }
+
+// Gamma's default order is id ascending (oldest, mostly dormant markets), so a
+// capped pull must ask for the most-traded markets first.
+func TestFetchActiveMarketsOrdersByVolume(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	if _, err := testClient(srv.URL).FetchActiveMarkets(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"order=volume24hr", "ascending=false"} {
+		if !strings.Contains(gotQuery, want) {
+			t.Errorf("query %q missing %q", gotQuery, want)
+		}
+	}
+}
