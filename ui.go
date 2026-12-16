@@ -60,7 +60,8 @@ func (s *spinner) run() {
 			close(s.done)
 			return
 		case <-ticker.C:
-			fmt.Printf("\r%c %s", frames[i%len(frames)], s.msg)
+			line := fitWidth(fmt.Sprintf("%c %s", frames[i%len(frames)], s.msg), terminalWidth(os.Stdout))
+			fmt.Printf("\r\033[K%s", line)
 			i++
 		}
 	}
@@ -79,4 +80,22 @@ func (s *spinner) Stop(final string) {
 	if final != "" {
 		fmt.Printf("%s\n", final)
 	}
+}
+
+// fitWidth clips line to fewer than width columns (one rune = one column) so
+// it never wraps: "\r" only returns to the start of the current row, so a
+// wrapped line would leave a stale copy behind on every redraw. Width 0 means
+// unknown and returns line unchanged.
+func fitWidth(line string, width int) string {
+	if width <= 0 {
+		return line
+	}
+	r := []rune(line)
+	if len(r) < width {
+		return line
+	}
+	if width < 2 {
+		return ""
+	}
+	return string(r[:width-2]) + "…"
 }
