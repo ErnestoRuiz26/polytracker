@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytracker</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --muted: #646b76; --line: #e3e6eb;
+    --accent: #2f5bea; --pos: #13834f; --neg: #c2362f; --warn: #a66a00; --chip: #eef1f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --ink: #e7eaee; --muted: #949ba6; --line: #262c35;
+      --accent: #7b9bff; --pos: #43c286; --neg: #ff7a70; --warn: #e0a83a; --chip: #212732;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 24px; padding: 14px 24px;
+    background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
+  nav { display: flex; gap: 4px; }
+  nav button { border: 0; background: none; color: var(--muted); font: inherit; padding: 6px 12px;
+    border-radius: 6px; cursor: pointer; }
+  nav button[aria-selected="true"] { background: var(--chip); color: var(--ink); font-weight: 600; }
+  .status { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; gap: 12px; align-items: center; }
+  .btn { border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: inherit;
+    font-size: 12px; padding: 5px 10px; border-radius: 6px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  main { padding: 20px 24px 48px; max-width: 1400px; margin: 0 auto; }
+  section[hidden] { display: none; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted);
+    margin: 28px 0 10px; font-weight: 600; }
+  h2:first-child { margin-top: 4px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 24px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--panel);
+    position: sticky; top: 0; cursor: pointer; user-select: none; }
+  th.num, td.num { text-align: right; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--chip); }
+  td.q { white-space: normal; min-width: 260px; max-width: 460px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .pos { color: var(--pos); } .neg { color: var(--neg); } .muted { color: var(--muted); }
+  .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--chip);
+    font-size: 12px; font-weight: 500; }
+  .chip.good { color: var(--pos); } .chip.bad { color: var(--neg); } .chip.warn { color: var(--warn); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin: 0 0 10px; flex-wrap: wrap; }
+  .toolbar input, .toolbar select { font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+  .toolbar input { width: 280px; }
+  .empty { padding: 28px; text-align: center; color: var(--muted); }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .copy { cursor: pointer; border: 0; background: none; color: var(--muted); font-size: 12px; padding: 0 4px; }
+  .copy:hover { color: var(--accent); }
+  .bar { display: inline-block; height: 8px; border-radius: 2px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Polytracker</h1>
+  <nav role="tablist">
+    <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+    <button role="tab" data-tab="watchlist" aria-selected="false">Watchlist</button>
+    <button role="tab" data-tab="alerts" aria-selected="false">Alerts</button>
+    <button role="tab" data-tab="backfill" aria-selected="false">Backfill</button>
+  </nav>
+  <div class="status">
+    <span id="status-text">Loading…</span>
+    <button class="btn" id="run-backfill">Run backfill</button>
+    <button class="btn" id="refresh">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <section id="tab-overview">
+    <h2>At a glance</h2>
+    <div class="kpis" id="kpis"></div>
+
+    <h2>Event study: drift after alert, in the whale's direction</h2>
+    <div class="card"><table id="t-horizons"></table></div>
+    <p class="note">Mean change in the alerted outcome's price after the whale's trade, signed so positive means the market moved the whale's way. If drift is already priced in at 1m, copying only works with very low latency.</p>
+
+    <h2>Resolved outcomes by signal score</h2>
+    <div class="card"><table id="t-scores"></table></div>
+    <p class="note">Excess return is settlement − entry price per share in the whale's direction (before fees). Copy@1m enters at the price one minute after the alert instead. Under ~100 resolved alerts, treat as anecdote.</p>
+
+    <h2>Resolved outcomes by category</h2>
+    <div class="card"><table id="t-cats"></table></div>
+  </section>
+
+  <section id="tab-watchlist" hidden>
+    <h2>Sharps</h2>
+    <div class="card"><table id="t-sharps"></table></div>
+    <h2>Whales (WATCH verdicts)</h2>
+    <div class="card"><table id="t-whales"></table></div>
+    <p class="note" id="wl-note"></p>
+  </section>
+
+  <section id="tab-alerts" hidden>
+    <div class="toolbar">
+      <input id="alert-filter" type="search" placeholder="Filter by market, wallet, outcome…">
+      <select id="alert-verdict">
+        <option value="">All copy verdicts</option>
+        <option>COPY</option><option>SKIP</option><option>UNKNOWN</option>
+      </select>
+      <span class="muted" id="alert-count"></span>
+    </div>
+    <div class="card"><table id="t-alerts"></table></div>
+  </section>
+
+  <section id="tab-backfill" hidden>
+    <div class="toolbar">
+      <input id="bf-filter" type="search" placeholder="Filter by market, wallet…">
+      <select id="bf-status">
+        <option value="">All statuses</option>
+        <option>resolved</option><option>open</option><option>void</option><option>unknown</option>
+      </select>
+      <span class="muted" id="bf-count"></span>
+    </div>
+    <div class="card"><table id="t-backfill"></table></div>
+    <p class="note">Full table also written as CSV beside the JSON file, ready for pandas or a spreadsheet.</p>
+  </section>
+</main>
+
+<script>
+"use strict";
+const state = { watchlist: null, alerts: null, backfill: null, status: null, sort: {} };
+
+// ---------- helpers ----------
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const safeUrl = u => /^https:\/\//i.test(u || "") ? u : "";
+const num = (v, d = 2) => v == null || isNaN(v) ? "—" : Number(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const usd = v => v == null ? "—" : (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 0 });
+const pct = (v, d = 0) => v == null ? "—" : (v * 100).toFixed(d) + "%";
+const signed = (v, d = 4) => v == null ? "—" : `<span class="${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${v > 0 ? "+" : ""}${Number(v).toFixed(d)}</span>`;
+const signedUsd = v => v == null ? "—" : `<span class="${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${usd(v)}</span>`;
+const ago = iso => {
+  if (!iso) return "never";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return Math.round(s / 3600) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+};
+const when = ts => ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
+const short = a => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
+const wallet = a => a ? `<a class="mono" href="https://polymarket.com/profile/${esc(a)}" target="_blank" rel="noopener noreferrer">${esc(short(a))}</a><button class="copy" data-copy="./polytracker track --wallet=${esc(a)}" title="Copy track command">⧉</button>` : "";
+const market = (q, url) => safeUrl(url) ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(q)}</a>` : esc(q);
+const chip = (text, kind) => `<span class="chip ${kind || ""}">${esc(text)}</span>`;
+const verdictChip = v => chip(v || "—", v === "COPY" || v === "WATCH" || v === "sharp" ? "good" : v === "SKIP" || v === "AVOID" || v === "failing" ? "bad" : "warn");
+
+async function getJSON(url) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(url + ": " + r.status);
+  return r.json();
+}
+
+// Sortable table: cols = [{key, label, num, html(row), sort(row)}]
+function renderTable(el, id, cols, rows, emptyMsg) {
+  if (!rows.length) { el.innerHTML = `<tbody><tr><td class="empty">${esc(emptyMsg)}</td></tr></tbody>`; return; }
+  const s = state.sort[id];
+  if (s) {
+    const c = cols.find(c => c.key === s.key);
+    const f = c.sort || (r => r[c.key]);
+    rows = [...rows].sort((a, b) => {
+      const x = f(a), y = f(b);
+      if (x == null && y == null) return 0;
+      if (x == null) return 1;
+      if (y == null) return -1;
+      return (x < y ? -1 : x > y ? 1 : 0) * s.dir;
+    });
+  }
+  const head = cols.map(c => `<th class="${c.num ? "num" : ""}" data-key="${c.key}">${esc(c.label)}${s && s.key === c.key ? (s.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("");
+  const body = rows.map(r => "<tr>" + cols.map(c => `<td class="${c.num ? "num" : ""} ${c.cls || ""}">${c.html ? c.html(r) : esc(r[c.key])}</td>`).join("") + "</tr>").join("");
+  el.innerHTML = `<thead><tr>${head}</tr></thead><tbody>${body}</tbody>`;
+  el.querySelectorAll("th").forEach(th => th.onclick = () => {
+    const k = th.dataset.key, cur = state.sort[id];
+    state.sort[id] = { key: k, dir: cur && cur.key === k ? -cur.dir : -1 };
+    renderAll();
+  });
+}
+
+// ---------- views ----------
+function renderOverview() {
+  const b = state.backfill, w = state.watchlist, a = state.alerts;
+  const s = b ? b.summary : null;
+  const ov = s ? s.overall : null;
+  const sharpsActive = w ? w.sharps.filter(x => x.status === "sharp").length : 0;
+  const h1 = s ? s.horizons.find(h => h.horizon === "1h") : null;
+  const kpis = [
+    ["Alerts recorded", a ? a.total : "—", s ? `${s.resolved} resolved · ${s.open} open` : ""],
+    ["Sharps", w ? sharpsActive : "—", w ? `${w.sharps.length - sharpsActive} failing re-check` : ""],
+    ["Whales on watch", w ? w.whales.length : "—", ""],
+    ["Whale accuracy", ov && ov.n ? pct(ov.accuracy) : "—", ov && ov.n ? `${ov.n} resolved · avg entry ${num(ov.meanEntryPrice, 2)}` : "needs resolved alerts"],
+    ["Excess / share", ov && ov.n ? signed(ov.meanExcessReturn, 3) : "—", ov && ov.n > 1 ? `± ${num(ov.stdErrExcess, 3)} se` : ""],
+    ["Drift at 1h", h1 && h1.n ? signed(h1.meanDrift, 3) : "—", h1 && h1.n ? `${h1.n} alerts · ${pct(h1.pctPositive)} up` : ""],
+  ];
+  document.getElementById("kpis").innerHTML = kpis.map(([l, v, sub]) =>
+    `<div class="kpi"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="sub">${esc(sub)}</div></div>`).join("");
+
+  const hs = s ? s.horizons : [];
+  const maxAbs = Math.max(0.0001, ...hs.map(h => Math.abs(h.meanDrift || 0)));
+  renderTable(document.getElementById("t-horizons"), "horizons", [
+    { key: "horizon", label: "Horizon" },
+    { key: "n", label: "n", num: true },
+    { key: "meanDrift", label: "Mean drift", num: true, html: r => r.n ? signed(r.meanDrift) : "—" },
+    { key: "stdErr", label: "± s.e.", num: true, html: r => r.n > 1 ? num(r.stdErr, 4) : "—" },
+    { key: "pctPositive", label: "% moved whale's way", num: true, html: r => r.n ? pct(r.pctPositive) : "—" },
+    { key: "bar", label: "", html: r => r.n ? `<span class="bar" style="width:${Math.round(Math.abs(r.meanDrift) / maxAbs * 120)}px;background:var(${r.meanDrift >= 0 ? "--pos" : "--neg"})"></span>` : "" },
+  ], hs, "Run backfill after collecting alerts.");
+
+  const bucketCols = first => [
+    { key: "label", label: first },
+    { key: "n", label: "Resolved", num: true },
+    { key: "accuracy", label: "Whale right", num: true, html: r => r.n ? pct(r.accuracy) : "—" },
+    { key: "meanEntryPrice", label: "Avg entry", num: true, html: r => r.n ? num(r.meanEntryPrice, 3) : "—" },
+    { key: "meanExcessReturn", label: "Excess / share", num: true, html: r => r.n ? signed(r.meanExcessReturn) : "—" },
+    { key: "stdErrExcess", label: "± s.e.", num: true, html: r => r.n > 1 ? num(r.stdErrExcess, 4) : "—" },
+    { key: "meanCopyReturn1m", label: "Copy@1m / share", num: true, html: r => r.nCopy1m ? signed(r.meanCopyReturn1m) : "—" },
+  ];
+  renderTable(document.getElementById("t-scores"), "scores", bucketCols("Score"),
+    s ? [...s.byScore, { ...s.overall, label: "All" }] : [], "No resolved alerts yet.");
+  renderTable(document.getElementById("t-cats"), "cats", bucketCols("Category"),
+    s && s.byCategory ? s.byCategory : [], "No resolved alerts yet.");
+}
+
+function renderWatchlist() {
+  const w = state.watchlist;
+  if (!w) return;
+  renderTable(document.getElementById("t-sharps"), "sharps", [
+    { key: "wallet", label: "Wallet", html: r => wallet(r.wallet) },
+    { key: "status", label: "Status", html: r => verdictChip(r.status) },
+    { key: "score", label: "Signals", num: true, html: r => `${r.score}/5` },
+    { key: "z", label: "Edge z", num: true, sort: r => r.metrics.z, html: r => num(r.metrics.z, 2) },
+    { key: "edge", label: "Edge", num: true, sort: r => r.metrics.edge, html: r => signed(r.metrics.edge, 3) },
+    { key: "roi", label: "ROI", num: true, sort: r => r.metrics.roi, html: r => pct(r.metrics.roi, 1) },
+    { key: "entries", label: "Entries", num: true, sort: r => r.metrics.entries, html: r => r.metrics.entries },
+    { key: "winRate", label: "Win rate", num: true, sort: r => r.metrics.winRate, html: r => pct(r.metrics.winRate) },
+    { key: "profit", label: "Profit (all-time)", num: true, sort: r => r.metrics.profitAllTime, html: r => signedUsd(r.metrics.profitAllTime) },
+    { key: "dd", label: "Max DD", num: true, sort: r => r.metrics.maxDrawdown, html: r => pct(r.metrics.maxDrawdown, 0) },
+    { key: "cat", label: "Top category", html: r => esc(r.metrics.topCategory || "") },
+    { key: "checkedAt", label: "Checked", html: r => `<span class="muted">${ago(r.checkedAt)}</span>` },
+    { key: "failedRules", label: "Failed rules", cls: "q", html: r => esc((r.failedRules || []).join("; ")) },
+  ], w.sharps, "No sharps yet. Run `./polytracker track`; auto-scout adds wallets that pass the sharp filter.");
+
+  renderTable(document.getElementById("t-whales"), "whales", [
+    { key: "wallet", label: "Wallet", html: r => wallet(r.wallet) },
+    { key: "verdict", label: "Verdict", html: r => verdictChip(r.verdict) },
+    { key: "realizedPnl", label: "Realized P&L", num: true, html: r => signedUsd(r.realizedPnl) },
+    { key: "roi", label: "ROI", num: true, html: r => pct(r.roi, 1) },
+    { key: "winRate", label: "Win rate", num: true, html: r => pct(r.winRate) },
+    { key: "resolvedPositions", label: "Resolved", num: true },
+    { key: "triggeredBy", label: "First seen on", cls: "q", html: r => esc(r.triggeredBy) },
+    { key: "updatedAt", label: "Updated", html: r => `<span class="muted">${ago(r.updatedAt)}</span>` },
+  ], w.whales, "No whales on the watchlist yet.");
+  document.getElementById("wl-note").textContent =
+    (w.error ? "Error: " + w.error + " · " : "") + "Watchlist file updated " + ago(w.updated) + ". ⧉ copies the track command for a wallet.";
+}
+
+function renderAlerts() {
+  const a = state.alerts;
+  if (!a) return;
+  const q = document.getElementById("alert-filter").value.toLowerCase();
+  const v = document.getElementById("alert-verdict").value;
+  const rows = a.alerts.filter(x => {
+    if (v && (x.context.copy ? x.context.copy.verdict : "") !== v) return false;
+    if (!q) return true;
+    return [x.market.question, x.trade.wallet, x.trade.outcome].join(" ").toLowerCase().includes(q);
+  });
+  document.getElementById("alert-count").textContent = `${rows.length} shown · ${a.total} recorded`;
+  renderTable(document.getElementById("t-alerts"), "alerts", [
+    { key: "ts", label: "Time", sort: r => r.trade.timestamp, html: r => when(r.trade.timestamp) },
+    { key: "q", label: "Market", cls: "q", sort: r => r.market.question, html: r => market(r.market.question, r.market.marketUrl) },
+    { key: "side", label: "Side", sort: r => r.trade.side, html: r => `${esc(r.trade.side)} ${chip(r.trade.outcome)}` },
+    { key: "usd", label: "USD", num: true, sort: r => r.trade.usdValue, html: r => usd(r.trade.usdValue) },
+    { key: "price", label: "Entry", num: true, sort: r => r.trade.price, html: r => num(r.trade.price, 3) },
+    { key: "mid", label: "Mid @alert", num: true, sort: r => r.context.currentMidpoint, html: r => r.context.currentMidpoint ? num(r.context.currentMidpoint, 3) : "—" },
+    { key: "oi", label: "% of OI", num: true, sort: r => r.context.tradeToOiRatio, html: r => pct(r.context.tradeToOiRatio, 1) },
+    { key: "score", label: "Score", num: true, sort: r => r.context.signalScore, html: r => num(r.context.signalScore, 0) },
+    { key: "action", label: "Action", sort: r => r.context.positionAction, html: r => esc(r.context.positionAction) },
+    { key: "wallet", label: "Wallet", sort: r => r.trade.wallet, html: r => wallet(r.trade.wallet) },
+    { key: "rec", label: "Wallet record", num: true, sort: r => r.context.walletStats ? r.context.walletStats.totalPnl : null,
+      html: r => r.context.walletStats ? `${signedUsd(r.context.walletStats.totalPnl)} <span class="muted">${pct(r.context.walletStats.winRate)}</span>` : "—" },
+    { key: "copy", label: "Copy", sort: r => r.context.copy ? r.context.copy.verdict : null, html: r => r.context.copy ? verdictChip(r.context.copy.verdict) : "—" },
+  ], rows, "No alerts recorded yet. Alerts from `./polytracker track` are archived automatically.");
+}
+
+function renderBackfill() {
+  const b = state.backfill;
+  if (!b) return;
+  const q = document.getElementById("bf-filter").value.toLowerCase();
+  const st = document.getElementById("bf-status").value;
+  const rows = b.rows.filter(r => (!st || r.status === st) && (!q || (r.question + " " + r.wallet).toLowerCase().includes(q)));
+  document.getElementById("bf-count").textContent = `${rows.length} rows · generated ${ago(b.generatedAt)}`;
+  const d = h => ({ key: "d" + h, label: "Δ" + h, num: true, sort: r => r.drift[h], html: r => signed(r.drift[h], 3) });
+  renderTable(document.getElementById("t-backfill"), "backfill", [
+    { key: "alertTs", label: "Time", html: r => when(r.alertTs) },
+    { key: "question", label: "Market", cls: "q", html: r => market(r.question, r.marketUrl) },
+    { key: "side", label: "Bet", html: r => `${esc(r.side)} ${chip(r.outcome)}` },
+    { key: "entryPrice", label: "Entry", num: true, html: r => num(r.entryPrice, 3) },
+    { key: "signalScore", label: "Score", num: true, html: r => num(r.signalScore, 0) },
+    d("1m"), d("5m"), d("1h"), d("24h"),
+    { key: "status", label: "Status", html: r => chip(r.status, r.status === "resolved" ? (r.whaleCorrect ? "good" : "bad") : "") },
+    { key: "excessReturn", label: "Excess", num: true, html: r => signed(r.excessReturn, 3) },
+    { key: "copyReturn1m", label: "Copy@1m", num: true, html: r => signed(r.copyReturn1m, 3) },
+    { key: "category", label: "Category", html: r => esc(r.category || "") },
+    { key: "wallet", label: "Wallet", html: r => wallet(r.wallet) },
+  ], rows, "Backfill table is empty. Click “Run backfill” once alerts are recorded.");
+}
+
+function renderStatus() {
+  const s = state.status;
+  if (!s) return;
+  const btn = document.getElementById("run-backfill");
+  btn.disabled = s.backfillRunning;
+  btn.textContent = s.backfillRunning ? "Backfilling…" : "Run backfill";
+  document.getElementById("status-text").textContent =
+    `Backfill ${ago(s.backfillUpdated)}` + (s.lastError ? " · last run failed" : "");
+  document.getElementById("status-text").title = s.lastError || "";
+}
+
+function renderAll() { renderStatus(); renderOverview(); renderWatchlist(); renderAlerts(); renderBackfill(); }
+
+async function load() {
+  const results = await Promise.allSettled([
+    getJSON("/api/status"), getJSON("/api/watchlist"), getJSON("/api/alerts?limit=1000"), getJSON("/api/backfill"),
+  ]);
+  const [st, wl, al, bf] = results.map(r => r.status === "fulfilled" ? r.value : null);
+  Object.assign(state, { status: st, watchlist: wl, alerts: al, backfill: bf });
+  renderAll();
+  const failed = results.filter(r => r.status === "rejected");
+  if (failed.length) document.getElementById("status-text").textContent = "Some data failed to load: " + failed[0].reason.message;
+}
+
+// ---------- wiring ----------
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-selected", x === b));
+  document.querySelectorAll("main section").forEach(s => s.hidden = s.id !== "tab-" + b.dataset.tab);
+  history.replaceState(null, "", "#" + b.dataset.tab);
+});
+const initial = location.hash.slice(1);
+if (initial) { const b = document.querySelector(`nav button[data-tab="${CSS.escape(initial)}"]`); if (b) b.click(); }
+
+["alert-filter", "alert-verdict"].forEach(id => document.getElementById(id).addEventListener("input", renderAlerts));
+["bf-filter", "bf-status"].forEach(id => document.getElementById(id).addEventListener("input", renderBackfill));
+document.getElementById("refresh").onclick = load;
+document.getElementById("run-backfill").onclick = async () => {
+  await fetch("/api/backfill/run", { method: "POST", headers: { "X-Polytracker": "1" } });
+  const poll = setInterval(async () => {
+    state.status = await getJSON("/api/status");
+    renderStatus();
+    if (!state.status.backfillRunning) { clearInterval(poll); load(); }
+  }, 1500);
+  load();
+};
+document.addEventListener("click", e => {
+  const c = e.target.closest("[data-copy]");
+  if (!c) return;
+  navigator.clipboard.writeText(c.dataset.copy).then(() => { c.textContent = "✓"; setTimeout(() => c.textContent = "⧉", 1200); });
+});
+
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>

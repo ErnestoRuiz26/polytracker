@@ -89,6 +89,15 @@ type Config struct {
 	// automatically if missing.
 	WatchlistFile string `json:"watchlist_file"`
 
+	// AlertArchiveFile is an append-only JSONL copy of every alert. Session
+	// logs are pruned daily, so this is the durable record the backfill
+	// command reads. Empty disables archiving.
+	AlertArchiveFile string `json:"alert_archive_file"`
+
+	// BackfillFile is where the backfill command writes its outcome table
+	// (JSON; a CSV twin is written beside it). Read by the dashboard.
+	BackfillFile string `json:"backfill_file"`
+
 	// Sharp configures the sharp-wallet filter (sections A-C of the spec);
 	// Copy configures the copy rules annotated on alerts (section D).
 	Sharp SharpConfig `json:"sharp"`
@@ -252,6 +261,8 @@ func defaults() *Config {
 		MaxMarketsPerCycle:    500,
 		AutoScout:             true,
 		WatchlistFile:         "watchlist.json",
+		AlertArchiveFile:      "data/alerts.jsonl",
+		BackfillFile:          "data/backfill.json",
 		GammaBaseURL:          "https://gamma-api.polymarket.com",
 		DataBaseURL:           "https://data-api.polymarket.com",
 		CLOBBaseURL:           "https://clob.polymarket.com",
@@ -298,6 +309,8 @@ func applyEnvOverrides(cfg *Config) {
 	envFloat("PT_MIN_SCORE", &cfg.MinScore)
 	envBool("PT_AUTO_SCOUT", &cfg.AutoScout)
 	envStrInto("PT_WATCHLIST_FILE", &cfg.WatchlistFile)
+	envStrInto("PT_ALERT_ARCHIVE", &cfg.AlertArchiveFile)
+	envStrInto("PT_BACKFILL_FILE", &cfg.BackfillFile)
 	envStrInto("PT_DISCORD_WEBHOOK", &cfg.DiscordWebhookURL)
 	envStrInto("PT_GAMMA_URL", &cfg.GammaBaseURL)
 	envStrInto("PT_DATA_URL", &cfg.DataBaseURL)

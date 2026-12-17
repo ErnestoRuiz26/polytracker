@@ -28,6 +28,12 @@ go build -o polytracker .
 
 # Rank several wallets side by side to decide which are worth copying
 ./polytracker compare 0xWALLET_A 0xWALLET_B 0xWALLET_C
+
+# Join recorded alerts with what happened next (event study + outcome table)
+./polytracker backfill
+
+# Local web dashboard: watchlist, alerts, backfill results
+./polytracker serve            # http://127.0.0.1:8787
 ```
 
 When tracking a specific wallet, the tool retrieves and paginates historical trades 10 at a time (sorted latest to oldest). Pressing `[Enter]` transitions to real-time tracking, polling every `poll_interval`. Log files are saved under `logs/` with names following `session_command_flag_DATE_TIME.log`.
@@ -167,6 +173,26 @@ By default alerts are only annotated. Set `copy.gate: true` (or `PT_COPY_GATE=tr
 
 **Known conflict — poll interval vs. the 45-second rule:** `poll_interval` is 60s by default and a poll sees trades up to a minute old, so many alerts will already fail `signal_age` (and the first cycle after startup replays older trades). The spec's suggested fix — a faster poll for saved sharps only — is **not built**; lower `poll_interval` or ask for it.
 
+### `backfill`
+
+Every alert is appended to `data/alerts.jsonl` (`alert_archive_file`), a durable record, because session logs are pruned daily. `backfill` joins each archived alert (plus any still in `logs/`) with:
+
+- the alerted outcome's price **1m, 5m, 1h and 24h** after the trade, and the drift signed in the whale's direction (+ = the market moved the whale's way);
+- once the market settles: settlement, whether the whale was right, **excess return** per share (`settlement − entry`, signed), and the same return if copied at the 1-minute price.
+
+It writes `data/backfill.json` plus a flat `data/backfill.csv` (pandas/spreadsheet-ready) and prints the event study and resolved accuracy by signal-score band. It is incremental: settled rows with every horizon fetched are never refetched, so rerun it freely. Feature columns are the alert's own at-alert-time snapshot, so the table has no lookahead. See `docs/math-models-research.md` for what to build on it.
+
+### `serve`
+
+A local dashboard (stdlib `net/http`, one embedded page) with four tabs: **Overview** (KPIs, event study, accuracy by score and category), **Watchlist** (sharps and whales, with a copy button for `track --wallet=…`), **Alerts** (filterable) and **Backfill** (row-level outcomes). It reads the files live, so leave it running next to `track`.
+
+```bash
+./polytracker serve --addr=127.0.0.1:8787 --refresh=30m
+```
+
+- `--refresh` reruns the backfill in the background (0 = never); the **Run backfill** button triggers one on demand.
+- It binds to loopback by default and rejects requests whose `Host` isn't loopback (DNS-rebinding guard). It has **no authentication**: don't bind it to `0.0.0.0` on an untrusted network.
+
 ---
 
 ## Discord Notifications
@@ -232,6 +258,8 @@ All settings live in **`settings.json`** alongside the binary. Edit this file to
 | `min_score` | `0` | Signal filter: drop flagged trades whose composite `signalScore` (0–100) is below this. `0` disables (alerts still annotated). |
 | `auto_scout` | `true` | Background-evaluate whale wallets seen in `track` mode and persist WATCH verdicts to the watchlist. |
 | `watchlist_file` | `"watchlist.json"` | Where auto-scout saves wallets (`whales` and `sharps` sections). Created automatically if missing. |
+| `alert_archive_file` | `"data/alerts.jsonl"` | Append-only JSONL copy of every alert (session logs are pruned daily). Empty disables it. |
+| `backfill_file` | `"data/backfill.json"` | Output of `backfill` (a `.csv` twin is written beside it); read by `serve`. |
 | `sharp` | see below | Sharp-filter thresholds. Any key may be overridden individually; the rest keep their defaults. |
 | `sharp.enabled` | `true` | Run the sharp filter inside auto-scout. `PT_SHARP_ENABLED` overrides. |
 | `sharp.min_positions` | `30` | Prefilter: skip the full evaluation for wallets with fewer positions (or non-positive blended P&L). |
@@ -280,6 +308,8 @@ For containerized deployments, every setting can be overridden via environment v
 | `PT_MIN_SCORE` | `min_score` |
 | `PT_AUTO_SCOUT` | `auto_scout` |
 | `PT_WATCHLIST_FILE` | `watchlist_file` |
+| `PT_ALERT_ARCHIVE` | `alert_archive_file` |
+| `PT_BACKFILL_FILE` | `backfill_file` |
 | `PT_SHARP_ENABLED` | `sharp.enabled` |
 | `PT_BANKROLL_USD` | `copy.bankroll_usd` |
 | `PT_COPY_GATE` | `copy.gate` |
@@ -419,7 +449,11 @@ polytracker/
 ├── sharp_fetch.go   Gathers a wallet's v2 positions/fills/rebates/Gamma data for the filter
 ├── gamma.go         Batched Gamma lookups: resolution, outcome prices, close time, tags
 ├── copyrules.go     Section D copy rules applied to alerts
-├── alerter.go       Structured JSON alert output via slog
+├── alerter.go       Structured JSON alert output via slog + durable alert archive
+├── backfill.go      backfill command: post-alert prices, resolutions, event-study summary
+├── serve.go         serve command: local dashboard + JSON API over the data files
+├── web/index.html   Dashboard page (embedded into the binary)
+├── docs/            Research notes (mathematical models)
 ├── ui.go            Terminal spinner for slow startup phases
 ├── settings.json    Configuration file (edit this)
 └── go.mod           Module definition (stdlib only, no external deps)

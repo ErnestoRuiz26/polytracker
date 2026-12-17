@@ -35,6 +35,7 @@ type GammaMarket struct {
 	ClosedTimeRaw    string     `json:"closedTime"`
 	EndDateRaw       string     `json:"endDate"`
 	OutcomePricesRaw string     `json:"outcomePrices"`
+	OutcomesRaw      string     `json:"outcomes"`
 	ClobTokenIDsRaw  string     `json:"clobTokenIds"`
 	Tags             []GammaTag `json:"tags"`
 	LiquidityNum     float64    `json:"liquidityNum"`
@@ -90,6 +91,23 @@ func (m *GammaMarket) TokenOutcomes() (map[string]float64, bool) {
 		out[tok] = p
 	}
 	return out, true
+}
+
+// TokenForOutcome returns the outcome token ID whose outcome name matches
+// name (case-insensitive), using the parallel outcomes/clobTokenIds arrays.
+func (m *GammaMarket) TokenForOutcome(name string) (string, bool) {
+	var tokens, outcomes []string
+	if json.Unmarshal([]byte(m.ClobTokenIDsRaw), &tokens) != nil ||
+		json.Unmarshal([]byte(m.OutcomesRaw), &outcomes) != nil ||
+		len(tokens) != len(outcomes) {
+		return "", false
+	}
+	for i, o := range outcomes {
+		if strings.EqualFold(strings.TrimSpace(o), strings.TrimSpace(name)) {
+			return tokens[i], true
+		}
+	}
+	return "", false
 }
 
 // Resolved reports whether the market has closed AND settled: every outcome

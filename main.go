@@ -28,6 +28,8 @@ func printUsage() {
 	fmt.Println("  track --wallet=[WALLET_ID]       Start tracking trade history and new trades for a specific wallet ID")
 	fmt.Println("  wallet-history [WALLET_ID]       Show realized P&L and win rate by entry price across a wallet's resolved positions")
 	fmt.Println("  compare [WALLET_ID] [WALLET_ID]… Rank wallets by realized P&L / win rate / ROI to decide which are worth copying")
+	fmt.Println("  backfill                         Join recorded alerts with post-alert prices and resolutions (event study table)")
+	fmt.Println("  serve [--addr=127.0.0.1:8787]    Local web dashboard: watchlist, alerts, backfill results")
 	fmt.Println("\nFlags for 'track':")
 	fmt.Println("  --wallet=[WALLET_ID]             (Optional) Specific wallet address to track")
 }
@@ -65,6 +67,8 @@ func main() {
 		walletID       string   // track --wallet target
 		historyWallet  string   // wallet-history positional target
 		compareWallets []string // compare positional targets
+		serveAddr      string   // serve --addr
+		serveRefresh   time.Duration
 	)
 
 	switch cmd {
@@ -96,6 +100,14 @@ func main() {
 			compareWallets = append(compareWallets, a)
 		}
 		cmdFlag = "compare"
+	case "backfill":
+		cmdFlag = "backfill"
+	case "serve":
+		serveCmd := flag.NewFlagSet("serve", flag.ExitOnError)
+		serveCmd.StringVar(&serveAddr, "addr", "127.0.0.1:8787", "Listen address (keep it on 127.0.0.1 unless you mean to expose it)")
+		serveCmd.DurationVar(&serveRefresh, "refresh", 30*time.Minute, "Re-run backfill in the background this often (0 = never)")
+		_ = serveCmd.Parse(os.Args[2:])
+		cmdFlag = "serve"
 	default:
 		fmt.Printf("Unknown command: %s\n\n", cmd)
 		printUsage()
@@ -105,6 +117,29 @@ func main() {
 	// Load config first so its log_level governs operational verbosity. The
 	// bootstrap handler above keeps LoadConfig's own messages quiet by default.
 	cfg := LoadConfig()
+
+	// backfill and serve are read-mostly utilities: they skip session-log
+	// creation (which also prunes old logs) and Discord lifecycle pings.
+	if cmd == "backfill" || cmd == "serve" {
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+			Level: parseLogLevel(cfg.LogLevel),
+		})))
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		client := NewClient(cfg)
+		defer client.Close()
+		var err error
+		if cmd == "backfill" {
+			err = RunBackfill(ctx, client, cfg)
+		} else {
+			err = RunServe(ctx, client, cfg, serveAddr, serveRefresh)
+		}
+		if err != nil {
+			slog.Error(cmd+" failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	logFile, err := setupLogging(cmdFlag, cfg.LogLevel)
 	if err != nil {
@@ -133,6 +168,14 @@ func main() {
 	}
 	notifier := NewDiscordNotifier(cfg.DiscordWebhookURL) // nil when unconfigured
 	alerter := NewAlerter(logFile, notifier)
+	if cfg.AlertArchiveFile != "" {
+		if af, err := OpenAlertArchive(cfg.AlertArchiveFile); err != nil {
+			slog.Warn("alert archive disabled", "error", err)
+		} else {
+			defer af.Close()
+			alerter.SetArchive(af)
+		}
+	}
 
 	slog.Info("polytracker starting",
 		"command", cmdFlag,

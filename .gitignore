@@ -7,3 +7,4 @@ CLAUDE.*
 # Build artifact
 polytracker
 watchlist.json
+data/

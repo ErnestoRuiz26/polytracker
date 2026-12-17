@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -16,6 +19,42 @@ import (
 type Alerter struct {
 	logger   *slog.Logger
 	notifier *DiscordNotifier // nil when Discord notifications are off
+
+	archiveMu sync.Mutex
+	archive   io.Writer // append-only JSONL of alerts; nil when off
+}
+
+// OpenAlertArchive opens (creating dirs as needed) the append-only alert
+// archive at path. Session logs are pruned daily; this file is the durable
+// record the backfill command reads.
+func OpenAlertArchive(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("create archive dir: %w", err)
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+}
+
+// SetArchive makes EmitAlert also append each alert as one JSON line to w.
+func (a *Alerter) SetArchive(w io.Writer) {
+	a.archiveMu.Lock()
+	a.archive = w
+	a.archiveMu.Unlock()
+}
+
+// archiveAlert appends one alert line to the archive (no-op when off).
+func (a *Alerter) archiveAlert(alert WhaleTrade) {
+	a.archiveMu.Lock()
+	defer a.archiveMu.Unlock()
+	if a.archive == nil {
+		return
+	}
+	raw, err := json.Marshal(alert)
+	if err != nil {
+		return
+	}
+	if _, err := a.archive.Write(append(raw, '\n')); err != nil {
+		slog.Warn("alert archive write failed", "error", err)
+	}
 }
 
 // NewAlerter creates an Alerter that writes JSON to the provided writer and,
@@ -35,6 +74,7 @@ func NewAlerter(w io.Writer, notifier *DiscordNotifier) *Alerter {
 // alert is queued for Discord (no-op when notifications are off).
 func (a *Alerter) EmitAlert(alert WhaleTrade) {
 	a.logJSON(alert)
+	a.archiveAlert(alert)
 	printSummary(alert)
 	a.notifier.Notify(alert)
 }
