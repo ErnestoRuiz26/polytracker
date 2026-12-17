@@ -18,7 +18,7 @@ func testDashboard(t *testing.T) (*dashboard, string) {
 		AlertArchiveFile: filepath.Join(dir, "alerts.jsonl"),
 		BackfillFile:     filepath.Join(dir, "backfill.json"),
 	}
-	return &dashboard{cfg: cfg, client: testClient("http://127.0.0.1:1"), allowHosts: allowedHosts("127.0.0.1:8787")}, dir
+	return &dashboard{cfg: cfg, client: testClient("http://127.0.0.1:1"), allowHosts: allowedHosts("127.0.0.1:8787", nil)}, dir
 }
 
 func serveReq(d *dashboard, method, path, host string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -94,5 +94,35 @@ func TestServeRunBackfillNeedsHeader(t *testing.T) {
 	}
 	if rec := serveReq(d, "GET", "/api/backfill/run", "127.0.0.1", map[string]string{"X-Polytracker": "1"}); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET run: %d", rec.Code)
+	}
+}
+
+func TestAllowedHostsWildcardIncludesLANNames(t *testing.T) {
+	m := allowedHosts("0.0.0.0:8787", []string{"Jetson.tailnet.ts.net"})
+	for _, ip := range localIPs() {
+		if !m[ip.String()] {
+			t.Fatalf("interface IP %s not allowed", ip)
+		}
+	}
+	if name, err := os.Hostname(); err == nil {
+		short := strings.ToLower(strings.SplitN(name, ".", 2)[0])
+		if !m[short] || !m[short+".local"] {
+			t.Fatalf("hostname %q / .local not allowed", short)
+		}
+	}
+	if !m["jetson.tailnet.ts.net"] {
+		t.Fatal("--allow-host name not allowed (case-insensitive)")
+	}
+	if m["evil.example.com"] {
+		t.Fatal("arbitrary host allowed")
+	}
+}
+
+func TestAllowedHostsLoopbackBindStaysLocal(t *testing.T) {
+	m := allowedHosts("127.0.0.1:8787", nil)
+	for _, ip := range localIPs() {
+		if !ip.IsLoopback() && m[ip.String()] {
+			t.Fatalf("LAN IP %s allowed on loopback bind", ip)
+		}
 	}
 }

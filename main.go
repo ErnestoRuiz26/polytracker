@@ -30,6 +30,7 @@ func printUsage() {
 	fmt.Println("  compare [WALLET_ID] [WALLET_ID]… Rank wallets by realized P&L / win rate / ROI to decide which are worth copying")
 	fmt.Println("  backfill                         Join recorded alerts with post-alert prices and resolutions (event study table)")
 	fmt.Println("  serve [--addr=127.0.0.1:8787]    Local web dashboard: watchlist, alerts, backfill results")
+	fmt.Println("                                   (--addr=0.0.0.0:8787 to open it from another machine on your LAN)")
 	fmt.Println("\nFlags for 'track':")
 	fmt.Println("  --wallet=[WALLET_ID]             (Optional) Specific wallet address to track")
 }
@@ -69,6 +70,7 @@ func main() {
 		compareWallets []string // compare positional targets
 		serveAddr      string   // serve --addr
 		serveRefresh   time.Duration
+		serveAllow     string // serve --allow-host (comma-separated)
 	)
 
 	switch cmd {
@@ -104,7 +106,8 @@ func main() {
 		cmdFlag = "backfill"
 	case "serve":
 		serveCmd := flag.NewFlagSet("serve", flag.ExitOnError)
-		serveCmd.StringVar(&serveAddr, "addr", "127.0.0.1:8787", "Listen address (keep it on 127.0.0.1 unless you mean to expose it)")
+		serveCmd.StringVar(&serveAddr, "addr", "127.0.0.1:8787", "Listen address; use 0.0.0.0:8787 to reach it from other machines on your network")
+		serveCmd.StringVar(&serveAllow, "allow-host", "", "Extra comma-separated Host names to accept (e.g. a Tailscale or DNS name)")
 		serveCmd.DurationVar(&serveRefresh, "refresh", 30*time.Minute, "Re-run backfill in the background this often (0 = never)")
 		_ = serveCmd.Parse(os.Args[2:])
 		cmdFlag = "serve"
@@ -132,7 +135,11 @@ func main() {
 		if cmd == "backfill" {
 			err = RunBackfill(ctx, client, cfg)
 		} else {
-			err = RunServe(ctx, client, cfg, serveAddr, serveRefresh)
+			var extra []string
+			if serveAllow != "" {
+				extra = strings.Split(serveAllow, ",")
+			}
+			err = RunServe(ctx, client, cfg, serveAddr, serveRefresh, extra)
 		}
 		if err != nil {
 			slog.Error(cmd+" failed", "error", err)

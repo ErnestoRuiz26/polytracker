@@ -44,8 +44,10 @@ type dashboard struct {
 
 // RunServe starts the dashboard and blocks until ctx is cancelled. refresh > 0
 // re-runs the backfill in the background on that interval.
-func RunServe(ctx context.Context, client *Client, cfg *Config, addr string, refresh time.Duration) error {
-	d := &dashboard{client: client, cfg: cfg, allowHosts: allowedHosts(addr)}
+// allowHost adds Host names to accept beyond the automatic set (see
+// allowedHosts).
+func RunServe(ctx context.Context, client *Client, cfg *Config, addr string, refresh time.Duration, allowHost []string) error {
+	d := &dashboard{client: client, cfg: cfg, allowHosts: allowedHosts(addr, allowHost)}
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -56,10 +58,18 @@ func RunServe(ctx context.Context, client *Client, cfg *Config, addr string, ref
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
-	if host, _, _ := net.SplitHostPort(addr); !isLoopbackHost(host) {
-		fmt.Fprintf(os.Stderr, "WARNING: dashboard bound to %s, reachable beyond this machine. It has no authentication.\n", addr)
-	}
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
 	fmt.Printf("Dashboard: http://%s  (Ctrl-C to stop)\n", displayAddr(ln.Addr().String()))
+	if bound, _, _ := net.SplitHostPort(addr); !isLoopbackHost(bound) {
+		fmt.Fprintf(os.Stderr, "WARNING: dashboard bound to %s, reachable beyond this machine. It has no authentication; use it only on a network you trust.\n", addr)
+		if isWildcardHost(host) || host == "::" {
+			for _, ip := range localIPs() {
+				if ip.To4() != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+					fmt.Printf("  from another machine: http://%s\n", net.JoinHostPort(ip.String(), port))
+				}
+			}
+		}
+	}
 
 	if refresh > 0 {
 		go d.refreshLoop(ctx, refresh)
@@ -100,7 +110,8 @@ func (d *dashboard) hostGuard(next http.Handler) http.Handler {
 			host = h
 		}
 		if !d.allowHosts[strings.ToLower(host)] {
-			http.Error(w, "forbidden host", http.StatusForbidden)
+			slog.Warn("dashboard request rejected: unrecognized Host header (add it with --allow-host)", "host", host)
+			http.Error(w, fmt.Sprintf("forbidden host %q: restart serve with --allow-host=%s", host, host), http.StatusForbidden)
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -110,19 +121,52 @@ func (d *dashboard) hostGuard(next http.Handler) http.Handler {
 	})
 }
 
-// allowedHosts is the set of Host header names accepted: loopback names, plus
-// the bound host when it's an explicit non-wildcard address.
-func allowedHosts(addr string) map[string]bool {
+// allowedHosts is the set of Host header names accepted: loopback names;
+// the bound host when it's an explicit address; when bound to all interfaces
+// (0.0.0.0 / ::), this machine's hostname (bare and .local) and every
+// interface IP, so the dashboard is reachable from the LAN by IP or mDNS
+// name; plus any extra names (e.g. a Tailscale or DNS name).
+func allowedHosts(addr string, extra []string) map[string]bool {
 	m := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
-	if h, _, err := net.SplitHostPort(addr); err == nil && h != "" && h != "0.0.0.0" && h != "::" {
+	h, _, err := net.SplitHostPort(addr)
+	if err == nil && h != "" && !isWildcardHost(h) {
 		m[strings.ToLower(h)] = true
 	}
-	if h, _, err := net.SplitHostPort(addr); err == nil && (h == "" || h == "0.0.0.0" || h == "::") {
-		if name, err := os.Hostname(); err == nil {
-			m[strings.ToLower(name)] = true
+	if err == nil && isWildcardHost(h) {
+		if name, err := os.Hostname(); err == nil && name != "" {
+			name = strings.ToLower(name)
+			m[name] = true
+			short := strings.SplitN(name, ".", 2)[0]
+			m[short] = true
+			m[short+".local"] = true
+		}
+		for _, ip := range localIPs() {
+			m[ip.String()] = true
+		}
+	}
+	for _, e := range extra {
+		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+			m[e] = true
 		}
 	}
 	return m
+}
+
+func isWildcardHost(h string) bool { return h == "" || h == "0.0.0.0" || h == "::" }
+
+// localIPs returns this machine's interface addresses.
+func localIPs() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []net.IP
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok {
+			out = append(out, ipn.IP)
+		}
+	}
+	return out
 }
 
 func isLoopbackHost(h string) bool {

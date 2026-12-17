@@ -191,7 +191,12 @@ A local dashboard (stdlib `net/http`, one embedded page) with four tabs: **Overv
 ```
 
 - `--refresh` reruns the backfill in the background (0 = never); the **Run backfill** button triggers one on demand.
-- It binds to loopback by default and rejects requests whose `Host` isn't loopback (DNS-rebinding guard). It has **no authentication**: don't bind it to `0.0.0.0` on an untrusted network.
+- It binds to loopback by default, so only the machine running it can open it.
+- **Running on another box (e.g. a Jetson or Raspberry Pi) and viewing from your laptop:** either
+  - bind to all interfaces: `./polytracker serve --addr=0.0.0.0:8787`, then open one of the `from another machine: http://<ip>:8787` URLs it prints (or `http://<hostname>.local:8787`); or
+  - keep the default bind and tunnel over SSH from the laptop: `ssh -N -L 8787:127.0.0.1:8787 user@jetson.local`, then open `http://127.0.0.1:8787` (encrypted, nothing exposed on the network).
+- Requests are rejected unless their `Host` is loopback, this machine's IP/hostname (when bound to `0.0.0.0`), or a name passed with `--allow-host=name1,name2` (e.g. a Tailscale name). This blocks DNS rebinding. A rejected request says which `--allow-host` to add.
+- It has **no authentication**: bind to `0.0.0.0` only on a network you trust, and open the port in the firewall if one is on (`sudo ufw allow 8787/tcp`).
 
 ---
 
