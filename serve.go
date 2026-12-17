@@ -63,10 +63,8 @@ func RunServe(ctx context.Context, client *Client, cfg *Config, addr string, ref
 	if bound, _, _ := net.SplitHostPort(addr); !isLoopbackHost(bound) {
 		fmt.Fprintf(os.Stderr, "WARNING: dashboard bound to %s, reachable beyond this machine. It has no authentication; use it only on a network you trust.\n", addr)
 		if isWildcardHost(host) || host == "::" {
-			for _, ip := range localIPs() {
-				if ip.To4() != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
-					fmt.Printf("  from another machine: http://%s\n", net.JoinHostPort(ip.String(), port))
-				}
+			for _, ip := range lanIPs() {
+				fmt.Printf("  from another machine: http://%s\n", net.JoinHostPort(ip.String(), port))
 			}
 		}
 	}
@@ -163,6 +161,47 @@ func localIPs() []net.IP {
 	var out []net.IP
 	for _, a := range addrs {
 		if ipn, ok := a.(*net.IPNet); ok {
+			out = append(out, ipn.IP)
+		}
+	}
+	return out
+}
+
+// virtualIfacePrefixes name container/VM bridge interfaces (Docker, libvirt,
+// CNI, ...). Their addresses exist only inside this host, so they are never
+// worth suggesting as a URL to open from another machine.
+var virtualIfacePrefixes = []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "lxc", "lxd", "podman", "vmnet", "vboxnet"}
+
+func isVirtualIface(name string) bool {
+	for _, p := range virtualIfacePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// lanIPs returns the IPv4 addresses of this machine's up, non-loopback,
+// non-virtual interfaces: the ones another machine on the network can use.
+func lanIPs() []net.IP {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []net.IP
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || isVirtualIface(ifc.Name) {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP.To4() == nil || ipn.IP.IsLinkLocalUnicast() {
+				continue
+			}
 			out = append(out, ipn.IP)
 		}
 	}

@@ -126,3 +126,16 @@ func TestAllowedHostsLoopbackBindStaysLocal(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVirtualIface(t *testing.T) {
+	for _, n := range []string{"docker0", "br-3f2a", "veth12ab", "virbr0"} {
+		if !isVirtualIface(n) {
+			t.Fatalf("%s should be virtual", n)
+		}
+	}
+	for _, n := range []string{"eth0", "wlan0", "en0", "l4tbr0", "tailscale0"} {
+		if isVirtualIface(n) {
+			t.Fatalf("%s should not be virtual", n)
+		}
+	}
+}
